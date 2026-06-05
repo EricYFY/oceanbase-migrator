@@ -1,0 +1,26 @@
+server:
+  port: 8080
+  servlet:
+    context-path: /oceanbase-migrator
+
+spring:
+  datasource:
+    source:
+      jdbc-url: jdbc:mysql://127.0.0.1:2881/sit_ebpm_ebbe_global
+      username: root
+      password: NJcb@1234.
+      driver-class-name: com.mysql.cj.jdbc.Driver
+    target:
+      jdbc-url: jdbc:mysql://127.0.0.1:2881/sit2_ebpm_ebbe_global
+      username: root
+      password: NJcb@1234.
+      driver-class-name: com.mysql.cj.jdbc.Driver
+  servlet:
+    multipart:
+      max-file-size: 50MB
+      max-request-size: 50MB
+
+mybatis:
+  mapper-locations: classpath:mapper/*.xml
+  configuration:
+    map-underscore-to-camel-case: true
