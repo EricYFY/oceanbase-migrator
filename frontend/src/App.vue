@@ -114,20 +114,104 @@
                        <el-tag :type="getStatusType(scope.row.status)">{{ getStatusLabel(scope.row.status) }}</el-tag>
                      </template>
                    </el-table-column>
-                   <el-table-column prop="dataCount" label="现有数据量" width="120" />
-                   <el-table-column label="操作">
-                     <template #default="scope">
-                       <el-button 
-                         v-if="['MISSING', 'DIFF_NO_DATA'].includes(scope.row.status)" 
-                         size="small" 
-                         type="primary" 
-                         @click="createTable(scope.row.tableName)">
-                         {{ scope.row.status === 'MISSING' ? '创建表' : '删除并重建' }}
-                       </el-button>
-                       <span v-if="scope.row.status === 'DIFF_WITH_DATA'" style="color:red; font-size: 12px;">需手动修复</span>
-                     </template>
-                   </el-table-column>
-                 </el-table>
+                    <el-table-column prop="dataCount" label="现有数据量" width="120" />
+                    <el-table-column label="操作" min-width="220">
+                      <template #default="scope">
+                        <el-button 
+                          v-if="['MISSING', 'DIFF_NO_DATA'].includes(scope.row.status)" 
+                          size="small" 
+                          type="primary" 
+                          @click="createTable(scope.row.tableName)">
+                          {{ scope.row.status === 'MISSING' ? '创建表' : '删除并重建' }}
+                        </el-button>
+                        <el-button
+                          v-if="scope.row.status !== 'MISSING'"
+                          size="small"
+                          :type="scope.row.status === 'MATCH' ? 'info' : 'warning'"
+                          @click="openColumnDiffModal(scope.row)">
+                          {{ scope.row.status === 'MATCH' ? '查看列结构' : '对比字段差异' }}
+                        </el-button>
+                        <span v-if="scope.row.status === 'DIFF_WITH_DATA'" style="color:red; font-size: 12px; margin-left: 8px;">需手动修复</span>
+                      </template>
+                    </el-table-column>
+                  </el-table>
+
+                  <!-- 单表模式下如发现表结构不一致，直接在下方自动展开详细差异对比区 -->
+                  <el-card 
+                    v-if="!sharding && schemaResult.targetStatusList && schemaResult.targetStatusList[0] && schemaResult.targetStatusList[0].status !== 'MISSING' && schemaResult.targetStatusList[0].status !== 'MATCH'" 
+                    class="mt-4" 
+                    style="border: 1px solid #e6a23c;"
+                  >
+                    <template #header>
+                      <div style="display: flex; justify-content: space-between; align-items: center;">
+                        <span style="font-weight: bold; color: #e6a23c;">
+                          ⚠️ 字段结构不一致对比明细 (源表: {{ schemaResult.sourceTableName }} vs 目标表: {{ schemaResult.targetStatusList[0].tableName }})
+                        </span>
+                      </div>
+                    </template>
+                    
+                    <div style="margin-bottom: 14px;">
+                      <el-radio-group v-model="diffFilterType" size="small">
+                        <el-radio-button label="all">全部字段 ({{ schemaResult.targetStatusList[0].columnDiffs?.length || 0 }})</el-radio-button>
+                        <el-radio-button label="diffOnly">仅看差异</el-radio-button>
+                        <el-radio-button label="MATCH">完全一致 ({{ schemaResult.targetStatusList[0].matchCount || 0 }})</el-radio-button>
+                        <el-radio-button label="TYPE_DIFF">类型不一致 ({{ schemaResult.targetStatusList[0].typeDiffCount || 0 }})</el-radio-button>
+                        <el-radio-button label="SOURCE_ONLY">源表有目标表无 ({{ schemaResult.targetStatusList[0].sourceOnlyCount || 0 }})</el-radio-button>
+                        <el-radio-button label="TARGET_ONLY">源表无目标表有 ({{ schemaResult.targetStatusList[0].targetOnlyCount || 0 }})</el-radio-button>
+                      </el-radio-group>
+                    </div>
+
+                    <el-table
+                      :data="getFilteredColumnDiffs(schemaResult.targetStatusList[0])"
+                      border
+                      max-height="400"
+                      :row-class-name="getDiffRowClassName"
+                      style="width: 100%;"
+                    >
+                      <el-table-column label="源表结构 (Source)" align="center">
+                        <el-table-column prop="sourceColName" label="字段名" min-width="130">
+                          <template #default="scope">
+                            <span :style="scope.row.sourceColName === '-' ? 'color:#909399;' : 'font-weight:600;'">
+                              {{ scope.row.sourceColName }}
+                            </span>
+                          </template>
+                        </el-table-column>
+                        <el-table-column prop="sourceColType" label="字段类型" min-width="120">
+                          <template #default="scope">
+                            <span :style="scope.row.sourceColType === '-' ? 'color:#909399;' : 'color:#409EFF; font-family:monospace;'">
+                              {{ scope.row.sourceColType }}
+                            </span>
+                          </template>
+                        </el-table-column>
+                      </el-table-column>
+
+                      <el-table-column label="对比状态" align="center" width="140">
+                        <template #default="scope">
+                          <el-tag v-if="scope.row.diffType === 'MATCH'" type="success" effect="light">一致</el-tag>
+                          <el-tag v-else-if="scope.row.diffType === 'TYPE_DIFF'" type="warning" effect="dark">类型不一致</el-tag>
+                          <el-tag v-else-if="scope.row.diffType === 'SOURCE_ONLY'" type="danger" effect="dark">源表有 / 目标表无</el-tag>
+                          <el-tag v-else-if="scope.row.diffType === 'TARGET_ONLY'" type="info" effect="dark">源表无 / 目标表有</el-tag>
+                        </template>
+                      </el-table-column>
+
+                      <el-table-column label="目标表结构 (Target)" align="center">
+                        <el-table-column prop="targetColName" label="字段名" min-width="130">
+                          <template #default="scope">
+                            <span :style="scope.row.targetColName === '-' ? 'color:#909399;' : 'font-weight:600;'">
+                              {{ scope.row.targetColName }}
+                            </span>
+                          </template>
+                        </el-table-column>
+                        <el-table-column prop="targetColType" label="字段类型" min-width="120">
+                          <template #default="scope">
+                            <span :style="scope.row.targetColType === '-' ? 'color:#909399;' : 'color:#67C23A; font-family:monospace;'">
+                              {{ scope.row.targetColType }}
+                            </span>
+                          </template>
+                        </el-table-column>
+                      </el-table-column>
+                    </el-table>
+                  </el-card>
                  
                  <el-button 
                    type="success" 
@@ -147,6 +231,15 @@
                </div>
                <div v-else>
                  <el-alert title="预迁移完成，准备校验数据" type="success" show-icon />
+                 
+                 <el-form label-width="120px" class="mt-4" v-if="schemaResult">
+                   <el-form-item label="附加校验字段">
+                     <el-select v-model="verifyFields" multiple filterable placeholder="请选择需要对比的字段 (可多选，选填)" style="width: 100%; max-width: 500px;">
+                       <el-option v-for="col in schemaResult.sourceColumns" :key="col.COLUMN_NAME" :label="col.COLUMN_NAME" :value="col.COLUMN_NAME" />
+                     </el-select>
+                   </el-form-item>
+                 </el-form>
+
                  <el-button type="primary" class="mt-4" @click="verifyMigration" :loading="verifying">执行数据校验</el-button>
                </div>
                
@@ -216,14 +309,14 @@
                        <div>标: {{scope.row.targetCount}}</div>
                      </template>
                    </el-table-column>
-                   <el-table-column v-for="col in verifyResult.numericCols" :key="col" :label="col + ' (总和/最大值/最小值)'" align="center" width="250">
+                   <el-table-column v-for="col in verifyResult.numericCols" :key="col" :label="col + ' (AVG/MAX/MIN)'" align="center" width="250">
                      <template #default="scope">
                        <div v-if="scope.row.metrics[col]">
                          <div :style="{color: scope.row.metrics[col].match === 'true' ? 'green' : 'red'}">
-                           源: {{scope.row.metrics[col].sourceSum}} / {{scope.row.metrics[col].sourceMax}} / {{scope.row.metrics[col].sourceMin}}
+                           源: {{scope.row.metrics[col].sourceAvg}} / {{scope.row.metrics[col].sourceMax}} / {{scope.row.metrics[col].sourceMin}}
                          </div>
                          <div :style="{color: scope.row.metrics[col].match === 'true' ? 'green' : 'red'}">
-                           标: {{scope.row.metrics[col].targetSum}} / {{scope.row.metrics[col].targetMax}} / {{scope.row.metrics[col].targetMin}}
+                           标: {{scope.row.metrics[col].targetAvg}} / {{scope.row.metrics[col].targetMax}} / {{scope.row.metrics[col].targetMin}}
                          </div>
                        </div>
                      </template>
@@ -245,13 +338,12 @@
                    确认无误，下一步
                  </el-button>
                  <el-button
-                   v-if="!verifyResult.isTotalMatch || !verifyResult.allMatch || !verifyResult.sampleMatch"
                    type="danger"
                    class="mt-4"
                    style="margin-left: 20px;"
                    @click="cleanupAndReset"
                    :loading="cleaningUp">
-                   删除临时表，回到首页
+                   放弃本次迁移 (删除临时表并回到首页)
                  </el-button>
                </div>
              </div>
@@ -279,6 +371,87 @@
         </el-card>
       </el-main>
     </el-container>
+    <el-dialog v-model="showProgress" title="任务执行中" width="500px" :close-on-click-modal="false" :show-close="false">
+      <div style="text-align: center; padding: 20px 0;">
+        <el-progress type="circle" :percentage="currentProgress" :status="currentProgress === 100 ? 'success' : ''"></el-progress>
+        <div style="margin-top: 20px; color: #606266;">{{ currentMessage }}</div>
+      </div>
+    </el-dialog>
+
+    <!-- 表结构差异对比弹窗 -->
+    <el-dialog
+      v-model="showColumnDiffModal"
+      :title="`表结构对比详情：源表 [${schemaResult?.sourceTableName}] vs 目标表 [${currentDiffTable?.tableName}]`"
+      width="850px"
+      :close-on-click-modal="false"
+    >
+      <div v-if="currentDiffTable">
+        <div style="margin-bottom: 16px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+          <el-radio-group v-model="diffFilterType" size="small">
+            <el-radio-button label="all">全部字段 ({{ currentDiffTable.columnDiffs?.length || 0 }})</el-radio-button>
+            <el-radio-button label="diffOnly">仅看差异</el-radio-button>
+            <el-radio-button label="MATCH">完全一致 ({{ currentDiffTable.matchCount || 0 }})</el-radio-button>
+            <el-radio-button label="TYPE_DIFF">类型不一致 ({{ currentDiffTable.typeDiffCount || 0 }})</el-radio-button>
+            <el-radio-button label="SOURCE_ONLY">源表有目标表无 ({{ currentDiffTable.sourceOnlyCount || 0 }})</el-radio-button>
+            <el-radio-button label="TARGET_ONLY">源表无目标表有 ({{ currentDiffTable.targetOnlyCount || 0 }})</el-radio-button>
+          </el-radio-group>
+        </div>
+
+        <el-table
+          :data="getFilteredColumnDiffs(currentDiffTable)"
+          border
+          max-height="460"
+          :row-class-name="getDiffRowClassName"
+          style="width: 100%;"
+        >
+          <el-table-column label="源表结构 (Source)" align="center">
+            <el-table-column prop="sourceColName" label="字段名" min-width="130">
+              <template #default="scope">
+                <span :style="scope.row.sourceColName === '-' ? 'color:#909399;' : 'font-weight:600;'">
+                  {{ scope.row.sourceColName }}
+                </span>
+              </template>
+            </el-table-column>
+            <el-table-column prop="sourceColType" label="字段类型" min-width="120">
+              <template #default="scope">
+                <span :style="scope.row.sourceColType === '-' ? 'color:#909399;' : 'color:#409EFF; font-family:monospace;'">
+                  {{ scope.row.sourceColType }}
+                </span>
+              </template>
+            </el-table-column>
+          </el-table-column>
+
+          <el-table-column label="对比状态" align="center" width="140">
+            <template #default="scope">
+              <el-tag v-if="scope.row.diffType === 'MATCH'" type="success" effect="light">一致</el-tag>
+              <el-tag v-else-if="scope.row.diffType === 'TYPE_DIFF'" type="warning" effect="dark">类型不一致</el-tag>
+              <el-tag v-else-if="scope.row.diffType === 'SOURCE_ONLY'" type="danger" effect="dark">源表有 / 目标表无</el-tag>
+              <el-tag v-else-if="scope.row.diffType === 'TARGET_ONLY'" type="info" effect="dark">源表无 / 目标表有</el-tag>
+            </template>
+          </el-table-column>
+
+          <el-table-column label="目标表结构 (Target)" align="center">
+            <el-table-column prop="targetColName" label="字段名" min-width="130">
+              <template #default="scope">
+                <span :style="scope.row.targetColName === '-' ? 'color:#909399;' : 'font-weight:600;'">
+                  {{ scope.row.targetColName }}
+                </span>
+              </template>
+            </el-table-column>
+            <el-table-column prop="targetColType" label="字段类型" min-width="120">
+              <template #default="scope">
+                <span :style="scope.row.targetColType === '-' ? 'color:#909399;' : 'color:#67C23A; font-family:monospace;'">
+                  {{ scope.row.targetColType }}
+                </span>
+              </template>
+            </el-table-column>
+          </el-table-column>
+        </el-table>
+      </div>
+      <template #footer>
+        <el-button type="primary" @click="showColumnDiffModal = false">关 闭</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -290,6 +463,7 @@ import { UploadFilled } from '@element-plus/icons-vue'
 
 const dbUrls = ref({ source: '', target: '' })
 const sourceTables = ref([])
+const verifyFields = ref([])
 const activeStep = ref(0)
 const taskId = ref('')
 const totalCustomers = ref(0)
@@ -301,6 +475,38 @@ const tableName = ref('')
 const sharding = ref(false)
 const checking = ref(false)
 const schemaResult = ref(null)
+const showColumnDiffModal = ref(false)
+const currentDiffTable = ref(null)
+const diffFilterType = ref('all')
+
+const openColumnDiffModal = (row) => {
+  currentDiffTable.value = row
+  diffFilterType.value = 'all'
+  showColumnDiffModal.value = true
+}
+
+const getFilteredColumnDiffs = (tableInfo) => {
+  if (!tableInfo || !tableInfo.columnDiffs) return []
+  let list = tableInfo.columnDiffs
+  if (diffFilterType.value === 'diffOnly') {
+    return list.filter(item => item.diffType !== 'MATCH')
+  }
+  if (diffFilterType.value !== 'all') {
+    return list.filter(item => item.diffType === diffFilterType.value)
+  }
+  return [...list].sort((a, b) => {
+    if (a.diffType !== 'MATCH' && b.diffType === 'MATCH') return -1
+    if (a.diffType === 'MATCH' && b.diffType !== 'MATCH') return 1
+    return 0
+  })
+}
+
+const getDiffRowClassName = ({ row }) => {
+  if (row.diffType === 'TYPE_DIFF') return 'row-warning'
+  if (row.diffType === 'SOURCE_ONLY') return 'row-danger'
+  if (row.diffType === 'TARGET_ONLY') return 'row-info'
+  return ''
+}
 const creatingAll = ref(false)
 
 const migrating = ref(false)
@@ -478,6 +684,47 @@ const createAllShardingTables = async () => {
   }
 }
 
+const currentProgress = ref(0)
+const currentMessage = ref('')
+const pollingInterval = ref(null)
+const showProgress = ref(false)
+
+const startPolling = (progressId, onSuccess, onError, onFinally) => {
+  showProgress.value = true
+  currentProgress.value = 0
+  currentMessage.value = '正在初始化...'
+  
+  pollingInterval.value = setInterval(async () => {
+    try {
+      const res = await axios.get(`/oceanbase-migrator/api/migration/progress`, {
+        params: { progressId }
+      })
+      if (res.data.code === 200) {
+        const info = res.data.data
+        currentProgress.value = info.percentage
+        currentMessage.value = info.message
+        
+        if (info.status === 'SUCCESS') {
+          clearInterval(pollingInterval.value)
+          setTimeout(() => { showProgress.value = false }, 500)
+          onSuccess(info.resultData)
+          onFinally()
+        } else if (info.status === 'FAILED') {
+          clearInterval(pollingInterval.value)
+          showProgress.value = false
+          onError(info.message)
+          onFinally()
+        }
+      }
+    } catch (e) {
+      clearInterval(pollingInterval.value)
+      showProgress.value = false
+      onError('查询进度失败')
+      onFinally()
+    }
+  }, 1000)
+}
+
 const startTempMigration = async () => {
   migrating.value = true
   try {
@@ -485,14 +732,20 @@ const startTempMigration = async () => {
       params: { taskId: taskId.value, tableName: tableName.value, sharding: sharding.value }
     })
     if (res.data.code === 200) {
-      tempPrefix.value = res.data.data
-      ElMessage.success('预迁移成功')
+      startPolling(res.data.data, (resultData) => {
+        tempPrefix.value = resultData
+        ElMessage.success('预迁移成功')
+      }, (errMsg) => {
+        ElMessage.error(errMsg)
+      }, () => {
+        migrating.value = false
+      })
     } else {
       ElMessage.error(res.data.message)
+      migrating.value = false
     }
   } catch (e) {
     ElMessage.error('预迁移请求失败')
-  } finally {
     migrating.value = false
   }
 }
@@ -501,17 +754,29 @@ const verifyMigration = async () => {
   verifying.value = true
   try {
     const res = await axios.get(`/oceanbase-migrator/api/migration/verify`, {
-      params: { taskId: taskId.value, tableName: tableName.value, tempPrefix: tempPrefix.value, sharding: sharding.value }
+      params: { 
+        taskId: taskId.value, 
+        tableName: tableName.value, 
+        tempPrefix: tempPrefix.value, 
+        sharding: sharding.value,
+        verifyFields: verifyFields.value.join(',')
+      }
     })
     if (res.data.code === 200) {
-      verifyResult.value = res.data.data
-      ElMessage.success('校验完成')
+      startPolling(res.data.data, (resultData) => {
+        verifyResult.value = resultData
+        ElMessage.success('校验完成')
+      }, (errMsg) => {
+        ElMessage.error(errMsg)
+      }, () => {
+        verifying.value = false
+      })
     } else {
       ElMessage.error(res.data.message)
+      verifying.value = false
     }
   } catch (e) {
     ElMessage.error('校验请求失败')
-  } finally {
     verifying.value = false
   }
 }
@@ -523,14 +788,20 @@ const commitMigration = async () => {
       params: { tableName: tableName.value, tempPrefix: tempPrefix.value, sharding: sharding.value }
     })
     if (res.data.code === 200) {
-      commitSuccess.value = true
-      ElMessage.success('正式迁移完成！')
+      startPolling(res.data.data, () => {
+        commitSuccess.value = true
+        ElMessage.success('正式迁移完成！')
+      }, (errMsg) => {
+        ElMessage.error(errMsg)
+      }, () => {
+        committing.value = false
+      })
     } else {
       ElMessage.error(res.data.message)
+      committing.value = false
     }
   } catch (e) {
     ElMessage.error('正式迁移失败')
-  } finally {
     committing.value = false
   }
 }
@@ -593,5 +864,14 @@ body {
 .success-message {
   margin-top: 20px;
   text-align: center;
+}
+.el-table .row-warning {
+  background: #fdf6ec !important;
+}
+.el-table .row-danger {
+  background: #fef0f0 !important;
+}
+.el-table .row-info {
+  background: #f4f4f5 !important;
 }
 </style>

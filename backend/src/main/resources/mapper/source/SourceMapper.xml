@@ -1,0 +1,109 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.oceanbase.migrator.mapper.source.SourceMapper">
+
+    <select id="getSourceTables" resultType="java.lang.String">
+        SHOW TABLES
+    </select>
+
+    <select id="getColumns" resultType="map">
+        SELECT COLUMN_NAME, COLUMN_TYPE
+        FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = #{tableName}
+        ORDER BY ORDINAL_POSITION
+    </select>
+
+    <select id="getCreateTableDdl" resultType="map">
+        SHOW CREATE TABLE `${tableName}`
+    </select>
+
+    <select id="getTableRowCount" resultType="java.lang.Long">
+        SELECT COUNT(1) FROM `${tableName}`
+    </select>
+
+    <select id="getTaskCustomerNos" resultType="java.lang.String">
+        SELECT cust_no FROM migration_task_customers 
+        WHERE task_id = #{taskId} 
+        ORDER BY id 
+        LIMIT #{limit} OFFSET #{offset}
+    </select>
+
+    <select id="getFullTableData" resultType="map">
+        SELECT * FROM `${tableName}` 
+        LIMIT #{limit} OFFSET #{offset}
+    </select>
+
+    <select id="getDataByCustNos" resultType="map">
+        SELECT * FROM `${tableName}` 
+        WHERE CUST_NO IN 
+        <foreach collection="custNos" item="custNo" open="(" separator="," close=")">
+            #{custNo}
+        </foreach>
+    </select>
+
+    <select id="verifyMigrationAggregate" resultType="map">
+        SELECT CUST_NO as cust_no_val, COUNT(1) as record_count
+        <if test="verifyFields != null and verifyFields.size() > 0">
+            <foreach collection="verifyFields" item="col">
+                , AVG(CAST(`${col}` AS DECIMAL(65,4))) as `avg_${col}`
+                , MAX(CAST(`${col}` AS DECIMAL(65,4))) as `max_${col}`
+                , MIN(CAST(`${col}` AS DECIMAL(65,4))) as `min_${col}`
+            </foreach>
+        </if>
+        FROM `${tableName}`
+        WHERE CUST_NO IN 
+        <foreach collection="custNos" item="custNo" open="(" separator="," close=")">
+            #{custNo}
+        </foreach>
+        GROUP BY CUST_NO
+    </select>
+
+    <select id="verifyFullTableMigrationAggregate" resultType="map">
+        SELECT COUNT(1) as record_count
+        <if test="verifyFields != null and verifyFields.size() > 0">
+            <foreach collection="verifyFields" item="col">
+                , AVG(CAST(`${col}` AS DECIMAL(65,4))) as `avg_${col}`
+                , MAX(CAST(`${col}` AS DECIMAL(65,4))) as `max_${col}`
+                , MIN(CAST(`${col}` AS DECIMAL(65,4))) as `min_${col}`
+            </foreach>
+        </if>
+        FROM `${tableName}`
+    </select>
+
+    <select id="getSampleData" resultType="map">
+        SELECT * FROM `${tableName}` LIMIT #{limit}
+    </select>
+
+    <update id="createTrackingTableIfNotExists">
+        CREATE TABLE IF NOT EXISTS migration_task_customers (
+            id BIGINT AUTO_INCREMENT PRIMARY KEY,
+            task_id VARCHAR(64) NOT NULL,
+            cust_no VARCHAR(64) NOT NULL,
+            create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            INDEX idx_task_id (task_id),
+            INDEX idx_cust_no (cust_no)
+        )
+    </update>
+
+    <insert id="insertTaskCustomersBatch">
+        INSERT INTO migration_task_customers (task_id, cust_no) VALUES
+        <foreach collection="list" item="item" separator=",">
+            (#{item.taskId}, #{item.custNo})
+        </foreach>
+    </insert>
+
+    <select id="getTaskCustomerListPaginated" resultType="java.lang.String">
+        SELECT cust_no FROM migration_task_customers WHERE task_id = #{taskId} ORDER BY id LIMIT #{limit} OFFSET #{offset}
+    </select>
+
+    <select id="getTaskCustomersCount" resultType="java.lang.Long">
+        SELECT COUNT(1) FROM migration_task_customers WHERE task_id = #{taskId}
+    </select>
+
+    <select id="getPrimaryKeyColumns" resultType="java.lang.String">
+        SELECT COLUMN_NAME
+        FROM information_schema.KEY_COLUMN_USAGE
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = #{tableName} AND CONSTRAINT_NAME = 'PRIMARY'
+    </select>
+
+</mapper>

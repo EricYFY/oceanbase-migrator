@@ -1,41 +1,41 @@
 package com.oceanbase.migrator.service;
 
+import com.oceanbase.migrator.mapper.source.SourceMapper;
+import com.oceanbase.migrator.mapper.target.TargetMapper;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.beans.factory.annotation.Qualifier;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
+import java.util.*;
 import java.util.stream.Collectors;
 
 @Service
 public class MigrationService {
 
     @Autowired
-    @Qualifier("sourceJdbcTemplate")
-    private JdbcTemplate sourceJdbcTemplate;
+    private SourceMapper sourceMapper;
 
     @Autowired
-    @Qualifier("targetJdbcTemplate")
-    private JdbcTemplate targetJdbcTemplate;
+    private TargetMapper targetMapper;
+
+    @Autowired
+    private ProgressService progressService;
 
     public List<String> getSourceTables() {
-        return sourceJdbcTemplate.queryForList("SHOW TABLES", String.class);
+        return sourceMapper.getSourceTables();
     }
 
     public Map<String, Object> checkSchema(String tableName, boolean sharding) {
         Map<String, Object> result = new HashMap<>();
 
         // 1. Check source table
-        List<Map<String, Object>> sourceColumns = getColumns(sourceJdbcTemplate, tableName);
+        List<Map<String, Object>> sourceColumns = sourceMapper.getColumns(tableName);
         if (sourceColumns.isEmpty()) {
             throw new RuntimeException("源数据库中不存在表：" + tableName);
         }
-        String sourceDdl = getCreateTableDdl(sourceJdbcTemplate, tableName);
-        Long sourceDataCount = getTableRowCount(sourceJdbcTemplate, tableName);
+        Map<String, Object> ddlMap = sourceMapper.getCreateTableDdl(tableName);
+        String sourceDdl = ddlMap != null ? (String) ddlMap.get("Create Table") : null;
+        Long sourceDataCount = sourceMapper.getTableRowCount(tableName);
 
         // 2. Check target tables
         List<Map<String, Object>> targetStatusList = new ArrayList<>();
@@ -65,6 +65,7 @@ public class MigrationService {
         result.put("targetStatusList", targetStatusList);
         result.put("canProceed", canProceed);
         result.put("hasCustNo", hasCustNo);
+        result.put("sourceColumns", sourceColumns);
 
         return result;
     }
@@ -73,79 +74,123 @@ public class MigrationService {
         Map<String, Object> status = new HashMap<>();
         status.put("tableName", targetTableName);
 
-        List<Map<String, Object>> targetColumns = getColumns(targetJdbcTemplate, targetTableName);
+        List<Map<String, Object>> targetColumns = targetMapper.getColumns(targetTableName);
         if (targetColumns.isEmpty()) {
             status.put("status", "MISSING");
             status.put("dataCount", 0);
+            status.put("columnDiffs", new ArrayList<>());
+            status.put("matchCount", 0);
+            status.put("typeDiffCount", 0);
+            status.put("sourceOnlyCount", sourceColumns.size());
+            status.put("targetOnlyCount", 0);
             return status;
         }
 
-        boolean isSchemaMatch = compareColumns(sourceColumns, targetColumns);
-        Long count = getTableRowCount(targetJdbcTemplate, targetTableName);
+        List<Map<String, Object>> columnDiffs = buildColumnDiffList(sourceColumns, targetColumns);
+        long matchCount = columnDiffs.stream().filter(d -> "MATCH".equals(d.get("diffType"))).count();
+        long typeDiffCount = columnDiffs.stream().filter(d -> "TYPE_DIFF".equals(d.get("diffType"))).count();
+        long sourceOnlyCount = columnDiffs.stream().filter(d -> "SOURCE_ONLY".equals(d.get("diffType"))).count();
+        long targetOnlyCount = columnDiffs.stream().filter(d -> "TARGET_ONLY".equals(d.get("diffType"))).count();
+
+        boolean isSchemaMatch = (typeDiffCount == 0 && sourceOnlyCount == 0 && targetOnlyCount == 0);
+        Long count = targetMapper.getTableRowCount(targetTableName);
 
         if (!isSchemaMatch) {
-            status.put("status", count > 0 ? "DIFF_WITH_DATA" : "DIFF_NO_DATA");
+            status.put("status", count != null && count > 0 ? "DIFF_WITH_DATA" : "DIFF_NO_DATA");
         } else {
             status.put("status", "MATCH");
         }
-        status.put("dataCount", count);
+        status.put("dataCount", count != null ? count : 0);
+        status.put("columnDiffs", columnDiffs);
+        status.put("matchCount", matchCount);
+        status.put("typeDiffCount", typeDiffCount);
+        status.put("sourceOnlyCount", sourceOnlyCount);
+        status.put("targetOnlyCount", targetOnlyCount);
 
         return status;
     }
 
-    private List<Map<String, Object>> getColumns(JdbcTemplate jdbcTemplate, String tableName) {
-        String sql = "SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? ORDER BY ORDINAL_POSITION";
-        return jdbcTemplate.queryForList(sql, tableName);
-    }
-
-    private String getCreateTableDdl(JdbcTemplate jdbcTemplate, String tableName) {
-        try {
-            Map<String, Object> map = jdbcTemplate.queryForMap("SHOW CREATE TABLE " + tableName);
-            return (String) map.get("Create Table");
-        } catch (Exception e) {
-            return null;
+    private List<Map<String, Object>> buildColumnDiffList(List<Map<String, Object>> sourceColumns, List<Map<String, Object>> targetColumns) {
+        Map<String, Map<String, Object>> targetColMap = new LinkedHashMap<>();
+        for (Map<String, Object> tCol : targetColumns) {
+            String name = (String) tCol.get("COLUMN_NAME");
+            if (name != null) {
+                targetColMap.put(name.toUpperCase(), tCol);
+            }
         }
-    }
 
-    private Long getTableRowCount(JdbcTemplate jdbcTemplate, String tableName) {
-        try {
-            return jdbcTemplate.queryForObject("SELECT COUNT(1) FROM " + tableName, Long.class);
-        } catch (Exception e) {
-            return 0L;
-        }
-    }
+        Set<String> matchedTargetCols = new HashSet<>();
+        List<Map<String, Object>> diffList = new ArrayList<>();
 
-    private boolean compareColumns(List<Map<String, Object>> source, List<Map<String, Object>> target) {
-        if (source.size() != target.size()) return false;
-        for (int i = 0; i < source.size(); i++) {
-            Map<String, Object> sCol = source.get(i);
-            Map<String, Object> tCol = target.get(i);
-            if (!sCol.get("COLUMN_NAME").equals(tCol.get("COLUMN_NAME"))) return false;
-            if (!sCol.get("COLUMN_TYPE").equals(tCol.get("COLUMN_TYPE"))) return false;
+        for (Map<String, Object> sCol : sourceColumns) {
+            String sName = (String) sCol.get("COLUMN_NAME");
+            String sType = (String) sCol.get("COLUMN_TYPE");
+            if (sName == null) continue;
+
+            Map<String, Object> diffItem = new HashMap<>();
+            diffItem.put("sourceColName", sName);
+            diffItem.put("sourceColType", sType != null ? sType : "");
+
+            Map<String, Object> tCol = targetColMap.get(sName.toUpperCase());
+            if (tCol != null) {
+                matchedTargetCols.add(sName.toUpperCase());
+                String tName = (String) tCol.get("COLUMN_NAME");
+                String tType = (String) tCol.get("COLUMN_TYPE");
+                diffItem.put("targetColName", tName);
+                diffItem.put("targetColType", tType != null ? tType : "");
+
+                if (Objects.equals(sType, tType) || (sType != null && tType != null && sType.equalsIgnoreCase(tType))) {
+                    diffItem.put("diffType", "MATCH");
+                } else {
+                    diffItem.put("diffType", "TYPE_DIFF");
+                }
+            } else {
+                diffItem.put("targetColName", "-");
+                diffItem.put("targetColType", "-");
+                diffItem.put("diffType", "SOURCE_ONLY");
+            }
+            diffList.add(diffItem);
         }
-        return true;
+
+        for (Map<String, Object> tCol : targetColumns) {
+            String tName = (String) tCol.get("COLUMN_NAME");
+            String tType = (String) tCol.get("COLUMN_TYPE");
+            if (tName == null) continue;
+
+            if (!matchedTargetCols.contains(tName.toUpperCase())) {
+                Map<String, Object> diffItem = new HashMap<>();
+                diffItem.put("sourceColName", "-");
+                diffItem.put("sourceColType", "-");
+                diffItem.put("targetColName", tName);
+                diffItem.put("targetColType", tType != null ? tType : "");
+                diffItem.put("diffType", "TARGET_ONLY");
+                diffList.add(diffItem);
+            }
+        }
+
+        return diffList;
     }
 
     public void createOrRecreateTable(String sourceTableName, String targetTableName) {
-        String sourceDdl = getCreateTableDdl(sourceJdbcTemplate, sourceTableName);
+        Map<String, Object> ddlMap = sourceMapper.getCreateTableDdl(sourceTableName);
+        String sourceDdl = ddlMap != null ? (String) ddlMap.get("Create Table") : null;
         if (sourceDdl == null) {
             throw new RuntimeException("Source table DDL not found");
         }
         
-        // Replace source table name with target table name in DDL
-        // Use backticks to handle table names properly
         String targetDdl = sourceDdl.replaceFirst("CREATE TABLE `?" + sourceTableName + "`?", "CREATE TABLE `" + targetTableName + "`");
 
         try {
-            targetJdbcTemplate.execute("DROP TABLE IF EXISTS `" + targetTableName + "`");
-            targetJdbcTemplate.execute(targetDdl);
+            targetMapper.dropTableIfExists(targetTableName);
+            targetMapper.executeDdl(targetDdl);
         } catch (Exception e) {
             throw new RuntimeException("Failed to create table " + targetTableName + ": " + e.getMessage());
         }
     }
 
     public void createShardingTables(String tableName) {
-        String sourceDdl = getCreateTableDdl(sourceJdbcTemplate, tableName);
+        Map<String, Object> ddlMap = sourceMapper.getCreateTableDdl(tableName);
+        String sourceDdl = ddlMap != null ? (String) ddlMap.get("Create Table") : null;
         if (sourceDdl == null) {
             throw new RuntimeException("源数据库中不存在表：" + tableName);
         }
@@ -153,19 +198,30 @@ public class MigrationService {
             String targetTableName = String.format("%s_%02d", tableName, i);
             String targetDdl = sourceDdl.replaceFirst("CREATE TABLE `?" + tableName + "`?", "CREATE TABLE `" + targetTableName + "`");
             try {
-                targetJdbcTemplate.execute("DROP TABLE IF EXISTS `" + targetTableName + "`");
-                targetJdbcTemplate.execute(targetDdl);
+                targetMapper.dropTableIfExists(targetTableName);
+                targetMapper.executeDdl(targetDdl);
             } catch (Exception e) {
                 throw new RuntimeException("Failed to create sharding table " + targetTableName + ": " + e.getMessage());
             }
         }
     }
 
-    public String startTempMigration(String taskId, String tableName, boolean sharding) {
+    @Async
+    public void startTempMigrationAsync(String progressId, String taskId, String tableName, boolean sharding) {
+        try {
+            String tempPrefix = startTempMigrationInternal(progressId, taskId, tableName, sharding);
+            progressService.completeTask(progressId, tempPrefix, "预迁移成功");
+        } catch (Exception e) {
+            progressService.failTask(progressId, e.getMessage());
+        }
+    }
+
+    private String startTempMigrationInternal(String progressId, String taskId, String tableName, boolean sharding) {
         String tempPrefix = "temp_" + tableName + "_" + taskId.substring(0, 8);
         
         // 1. Create temp tables
-        List<Map<String, Object>> columns = getColumns(sourceJdbcTemplate, tableName);
+        List<Map<String, Object>> columnsInfo = sourceMapper.getColumns(tableName);
+        List<String> columns = columnsInfo.stream().map(c -> (String) c.get("COLUMN_NAME")).collect(Collectors.toList());
         if (sharding) {
             for (int i = 0; i < 100; i++) {
                 createOrRecreateTable(tableName, String.format("%s_%02d", tempPrefix, i));
@@ -175,15 +231,20 @@ public class MigrationService {
         }
         
         // 2. Fetch customers and copy data
-        boolean hasCustNo = columns.stream().anyMatch(c -> "CUST_NO".equalsIgnoreCase((String) c.get("COLUMN_NAME")));
+        boolean hasCustNo = columnsInfo.stream().anyMatch(c -> "CUST_NO".equalsIgnoreCase((String) c.get("COLUMN_NAME")));
         
         if (hasCustNo) {
             int pageSize = 1000;
             int offset = 0;
+            Long totalCount = sourceMapper.getTaskCustomersCount(taskId);
+            if (totalCount == null) totalCount = 1L;
+            
             while (true) {
-                String sql = "SELECT cust_no FROM migration_task_customers WHERE task_id = ? ORDER BY id LIMIT " + pageSize + " OFFSET " + offset;
-                List<String> custNos = sourceJdbcTemplate.queryForList(sql, String.class, taskId);
+                List<String> custNos = sourceMapper.getTaskCustomerNos(taskId, pageSize, offset);
                 if (custNos.isEmpty()) break;
+                
+                int percent = (int) (10 + ((double) offset / totalCount) * 80);
+                progressService.updateProgress(progressId, percent, "正在迁移客户数据: 已处理 " + offset + " 个");
                 
                 if (sharding) {
                     Map<String, List<String>> shardingMap = new HashMap<>();
@@ -206,104 +267,110 @@ public class MigrationService {
             int pageSize = 1000;
             long offset = 0;
             while (true) {
-                String selectSql = "SELECT * FROM `" + tableName + "` LIMIT " + pageSize + " OFFSET " + offset;
-                List<Map<String, Object>> rows = sourceJdbcTemplate.queryForList(selectSql);
+                List<Map<String, Object>> rows = sourceMapper.getFullTableData(tableName, pageSize, offset);
                 if (rows.isEmpty()) break;
+                
+                progressService.updateProgress(progressId, (int)(10 + (offset % 80)), "正在迁移全表数据: 已处理 " + offset + " 条");
                 
                 String targetTempTable = tempPrefix; // sharding is false if !hasCustNo
                 
-                String cols = columns.stream().map(c -> "`" + c.get("COLUMN_NAME") + "`").collect(Collectors.joining(", "));
-                String placeholders = columns.stream().map(c -> "?").collect(Collectors.joining(", "));
-                String insertSql = "INSERT INTO `" + targetTempTable + "` (" + cols + ") VALUES (" + placeholders + ")";
-                
-                List<Object[]> batchArgs = new ArrayList<>();
+                List<List<Object>> rowsArgs = new ArrayList<>();
                 for (Map<String, Object> row : rows) {
-                    Object[] args = new Object[columns.size()];
-                    for (int i = 0; i < columns.size(); i++) {
-                        args[i] = row.get(columns.get(i).get("COLUMN_NAME"));
+                    List<Object> args = new ArrayList<>();
+                    for (String colName : columns) {
+                        args.add(row.get(colName));
                     }
-                    batchArgs.add(args);
+                    rowsArgs.add(args);
                 }
-                targetJdbcTemplate.batchUpdate(insertSql, batchArgs);
+                targetMapper.batchInsert(targetTempTable, columns, rowsArgs);
                 offset += pageSize;
             }
         }
+        progressService.updateProgress(progressId, 95, "正在完成预迁移...");
         return tempPrefix;
     }
 
-    private void copyData(String sourceTable, String targetTable, List<String> custNos, List<Map<String, Object>> columns) {
+    private void copyData(String sourceTable, String targetTable, List<String> custNos, List<String> columns) {
         if (custNos.isEmpty()) return;
         
-        String inClause = custNos.stream().map(c -> "'" + c + "'").collect(Collectors.joining(","));
-        String selectSql = "SELECT * FROM " + sourceTable + " WHERE CUST_NO IN (" + inClause + ")";
-        List<Map<String, Object>> rows = sourceJdbcTemplate.queryForList(selectSql);
-        
+        List<Map<String, Object>> rows = sourceMapper.getDataByCustNos(sourceTable, custNos);
         if (rows.isEmpty()) return;
         
-        String cols = columns.stream().map(c -> (String) c.get("COLUMN_NAME")).collect(Collectors.joining(", "));
-        String placeholders = columns.stream().map(c -> "?").collect(Collectors.joining(", "));
-        String insertSql = "INSERT INTO " + targetTable + " (" + cols + ") VALUES (" + placeholders + ")";
-        
-        List<Object[]> batchArgs = new ArrayList<>();
+        List<List<Object>> rowsArgs = new ArrayList<>();
         for (Map<String, Object> row : rows) {
-            Object[] args = new Object[columns.size()];
-            for (int i = 0; i < columns.size(); i++) {
-                args[i] = row.get(columns.get(i).get("COLUMN_NAME"));
+            List<Object> args = new ArrayList<>();
+            for (String colName : columns) {
+                args.add(row.get(colName));
             }
-            batchArgs.add(args);
+            rowsArgs.add(args);
         }
-        targetJdbcTemplate.batchUpdate(insertSql, batchArgs);
+        targetMapper.batchInsert(targetTable, columns, rowsArgs);
     }
 
-    public Map<String, Object> verifyMigration(String taskId, String tableName, String tempPrefix, boolean sharding) {
+    @Async
+    public void verifyMigrationAsync(String progressId, String taskId, String tableName, String tempPrefix, boolean sharding, List<String> verifyFields) {
+        try {
+            Map<String, Object> result = verifyMigrationInternal(progressId, taskId, tableName, tempPrefix, sharding, verifyFields);
+            progressService.completeTask(progressId, result, "校验成功");
+        } catch (Exception e) {
+            progressService.failTask(progressId, e.getMessage());
+        }
+    }
+
+    private Map<String, Object> verifyMigrationInternal(String progressId, String taskId, String tableName, String tempPrefix, boolean sharding, List<String> verifyFields) {
         Map<String, Object> result = new HashMap<>();
+        progressService.updateProgress(progressId, 10, "正在获取字段信息...");
         
-        List<Map<String, Object>> columns = getColumns(sourceJdbcTemplate, tableName);
-        List<String> numericCols = new ArrayList<>();
+        List<Map<String, Object>> columns = sourceMapper.getColumns(tableName);
+        if (verifyFields == null) verifyFields = new ArrayList<>();
+        List<String> numericCols = verifyFields.stream().filter(s -> s != null && !s.trim().isEmpty()).collect(Collectors.toList());
         boolean hasCustNo = false;
         for (Map<String, Object> col : columns) {
             String colName = (String) col.get("COLUMN_NAME");
             if ("CUST_NO".equalsIgnoreCase(colName)) hasCustNo = true;
-            String type = ((String) col.get("COLUMN_TYPE")).toLowerCase();
-            if (type.contains("int") || type.contains("decimal") || type.contains("numeric") || type.contains("float") || type.contains("double")) {
-                numericCols.add(colName);
-            }
         }
         
         if (!hasCustNo) {
-            return verifyFullTableMigration(tableName, tempPrefix, columns, numericCols);
+            return verifyFullTableMigration(progressId, tableName, tempPrefix, columns, numericCols);
         }
         
-        StringBuilder selectClause = new StringBuilder("CUST_NO as cust_no_val, COUNT(1) as record_count");
-        for (String col : numericCols) {
-            selectClause.append(", SUM(`").append(col).append("`) as sum_").append(col);
-            selectClause.append(", MAX(`").append(col).append("`) as max_").append(col);
-            selectClause.append(", MIN(`").append(col).append("`) as min_").append(col);
+        List<String> sampleCustNos = sourceMapper.getTaskCustomerNos(taskId, 1000000, 0); // Get all task cust nos to compare
+        if (sampleCustNos.isEmpty()) {
+             // Handle empty correctly
+             sampleCustNos = new ArrayList<>();
+             sampleCustNos.add("-1"); // Dummy
         }
-        
-        String sourceSql = "SELECT " + selectClause.toString() + " FROM `" + tableName + 
-                           "` WHERE CUST_NO IN (SELECT cust_no FROM migration_task_customers WHERE task_id = ?) GROUP BY CUST_NO";
-        List<Map<String, Object>> sourceStats = sourceJdbcTemplate.queryForList(sourceSql, taskId);
-        
+
+        progressService.updateProgress(progressId, 30, "正在从源库和目标库提取聚合数据...");
+        List<Map<String, Object>> sourceStats = sourceMapper.verifyMigrationAggregate(tableName, numericCols, sampleCustNos);
         List<Map<String, Object>> targetStats = new ArrayList<>();
+
         if (sharding) {
             for (int i = 0; i < 100; i++) {
                 String tempTable = String.format("%s_%02d", tempPrefix, i);
-                String targetSql = "SELECT " + selectClause.toString() + " FROM `" + tempTable + "` GROUP BY CUST_NO";
-                targetStats.addAll(targetJdbcTemplate.queryForList(targetSql));
+                try {
+                    List<Map<String, Object>> ts = targetMapper.verifyMigrationAggregate(tempTable, numericCols, sampleCustNos);
+                    if (ts != null) targetStats.addAll(ts);
+                } catch(Exception e) {} // table might not exist
+                
+                if (i % 10 == 0) {
+                    progressService.updateProgress(progressId, 30 + (i / 2), "正在聚合目标分表数据... (" + i + "%)");
+                }
             }
         } else {
-            String targetSql = "SELECT " + selectClause.toString() + " FROM `" + tempPrefix + "` GROUP BY CUST_NO";
-            targetStats.addAll(targetJdbcTemplate.queryForList(targetSql));
+            List<Map<String, Object>> ts = targetMapper.verifyMigrationAggregate(tempPrefix, numericCols, sampleCustNos);
+            if (ts != null) targetStats.addAll(ts);
         }
+        
+        progressService.updateProgress(progressId, 85, "正在进行最后的数据校验核对...");
         
         long sourceTotal = 0;
         for (Map<String, Object> stat : sourceStats) {
-            sourceTotal += ((Number) stat.get("record_count")).longValue();
+            sourceTotal += stat.get("record_count") != null ? ((Number) stat.get("record_count")).longValue() : 0;
         }
         long targetTotal = 0;
         for (Map<String, Object> stat : targetStats) {
-            targetTotal += ((Number) stat.get("record_count")).longValue();
+            targetTotal += stat.get("record_count") != null ? ((Number) stat.get("record_count")).longValue() : 0;
         }
         
         Map<String, Map<String, Object>> targetMap = new HashMap<>();
@@ -330,28 +397,24 @@ public class MigrationService {
             
             Map<String, Object> metrics = new HashMap<>();
             for (String col : numericCols) {
-                String sumKey = "sum_" + col;
+                String avgKey = "avg_" + col;
                 String maxKey = "max_" + col;
                 String minKey = "min_" + col;
                 
-                String sSum = sStat.get(sumKey) != null ? sStat.get(sumKey).toString() : "null";
+                String sAvg = sStat.get(avgKey) != null ? sStat.get(avgKey).toString() : "null";
                 String sMax = sStat.get(maxKey) != null ? sStat.get(maxKey).toString() : "null";
                 String sMin = sStat.get(minKey) != null ? sStat.get(minKey).toString() : "null";
                 
-                String tSum = tStat != null && tStat.get(sumKey) != null ? tStat.get(sumKey).toString() : "null";
+                String tAvg = tStat != null && tStat.get(avgKey) != null ? tStat.get(avgKey).toString() : "null";
                 String tMax = tStat != null && tStat.get(maxKey) != null ? tStat.get(maxKey).toString() : "null";
                 String tMin = tStat != null && tStat.get(minKey) != null ? tStat.get(minKey).toString() : "null";
                 
-                // Special handling for big decimal formatting differences
-                if (sSum.contains(".") && sSum.endsWith("0")) sSum = String.valueOf(Double.parseDouble(sSum));
-                if (tSum.contains(".") && tSum.endsWith("0")) tSum = String.valueOf(Double.parseDouble(tSum));
-                
-                boolean colMatch = sSum.equals(tSum) && sMax.equals(tMax) && sMin.equals(tMin);
+                boolean colMatch = isMetricEqual(sAvg, tAvg) && isMetricEqual(sMax, tMax) && isMetricEqual(sMin, tMin);
                 if (!colMatch) rowMatch = false;
                 
                 Map<String, String> metricDetail = new HashMap<>();
-                metricDetail.put("sourceSum", sSum);
-                metricDetail.put("targetSum", tSum);
+                metricDetail.put("sourceAvg", sAvg);
+                metricDetail.put("targetAvg", tAvg);
                 metricDetail.put("sourceMax", sMax);
                 metricDetail.put("targetMax", tMax);
                 metricDetail.put("sourceMin", sMin);
@@ -375,19 +438,19 @@ public class MigrationService {
         result.put("numericCols", numericCols);
         
         // Data Sampling (Up to 3 customers)
-        String sampleSql = "SELECT cust_no FROM migration_task_customers WHERE task_id = ? LIMIT 3";
-        List<String> sampleCustNos = sourceJdbcTemplate.queryForList(sampleSql, String.class, taskId);
+        List<String> threeCustNos = sourceMapper.getTaskCustomerNos(taskId, 3, 0);
         
         List<Map<String, Object>> sampleDetails = new ArrayList<>();
         boolean sampleMatch = true;
         
-        for (String cNo : sampleCustNos) {
+        for (String cNo : threeCustNos) {
             Map<String, Object> detail = new HashMap<>();
             detail.put("custNo", cNo);
             
             // Source row
-            String sRowSql = "SELECT * FROM `" + tableName + "` WHERE CUST_NO = ? LIMIT 1";
-            List<Map<String, Object>> sRows = sourceJdbcTemplate.queryForList(sRowSql, cNo);
+            List<String> sc = new ArrayList<>();
+            sc.add(cNo);
+            List<Map<String, Object>> sRows = sourceMapper.getDataByCustNos(tableName, sc);
             Map<String, Object> sRow = sRows.isEmpty() ? null : sRows.get(0);
             detail.put("sourceData", sRow);
             
@@ -396,15 +459,13 @@ public class MigrationService {
             if (sharding) {
                 String suffix = cNo.length() >= 2 ? cNo.substring(cNo.length() - 2) : String.format("%02d", Integer.parseInt(cNo));
                 String targetTempTable = tempPrefix + "_" + suffix;
-                String tRowSql = "SELECT * FROM `" + targetTempTable + "` WHERE CUST_NO = ? LIMIT 1";
                 try {
-                    List<Map<String, Object>> tRows = targetJdbcTemplate.queryForList(tRowSql, cNo);
+                    List<Map<String, Object>> tRows = targetMapper.getDataByCustNos(targetTempTable, sc);
                     if (!tRows.isEmpty()) tRow = tRows.get(0);
-                } catch(Exception e) {} // ignore missing table here
+                } catch(Exception e) {}
             } else {
-                String tRowSql = "SELECT * FROM `" + tempPrefix + "` WHERE CUST_NO = ? LIMIT 1";
                 try {
-                    List<Map<String, Object>> tRows = targetJdbcTemplate.queryForList(tRowSql, cNo);
+                    List<Map<String, Object>> tRows = targetMapper.getDataByCustNos(tempPrefix, sc);
                     if (!tRows.isEmpty()) tRow = tRows.get(0);
                 } catch(Exception e) {}
             }
@@ -429,30 +490,20 @@ public class MigrationService {
         
         result.put("sampleMatch", sampleMatch);
         result.put("sampleDetails", sampleDetails);
-        
         result.put("hasCustNo", true);
         
         return result;
     }
 
-    private Map<String, Object> verifyFullTableMigration(String tableName, String tempPrefix, List<Map<String, Object>> columns, List<String> numericCols) {
+    private Map<String, Object> verifyFullTableMigration(String progressId, String tableName, String tempPrefix, List<Map<String, Object>> columns, List<String> numericCols) {
+        progressService.updateProgress(progressId, 40, "正在查询全表总量和聚合统计...");
         Map<String, Object> result = new HashMap<>();
         
-        StringBuilder selectClause = new StringBuilder("COUNT(1) as record_count");
-        for (String col : numericCols) {
-            selectClause.append(", SUM(`").append(col).append("`) as sum_").append(col);
-            selectClause.append(", MAX(`").append(col).append("`) as max_").append(col);
-            selectClause.append(", MIN(`").append(col).append("`) as min_").append(col);
-        }
+        Map<String, Object> sStat = sourceMapper.verifyFullTableMigrationAggregate(tableName, numericCols);
+        Map<String, Object> tStat = targetMapper.verifyFullTableMigrationAggregate(tempPrefix, numericCols);
         
-        String sourceSql = "SELECT " + selectClause.toString() + " FROM `" + tableName + "`";
-        String targetSql = "SELECT " + selectClause.toString() + " FROM `" + tempPrefix + "`";
-        
-        Map<String, Object> sStat = sourceJdbcTemplate.queryForMap(sourceSql);
-        Map<String, Object> tStat = targetJdbcTemplate.queryForMap(targetSql);
-        
-        long sourceTotal = ((Number) sStat.get("record_count")).longValue();
-        long targetTotal = ((Number) tStat.get("record_count")).longValue();
+        long sourceTotal = sStat != null && sStat.get("record_count") != null ? ((Number) sStat.get("record_count")).longValue() : 0;
+        long targetTotal = tStat != null && tStat.get("record_count") != null ? ((Number) tStat.get("record_count")).longValue() : 0;
         
         List<Map<String, Object>> detailedReport = new ArrayList<>();
         Map<String, Object> row = new HashMap<>();
@@ -463,27 +514,24 @@ public class MigrationService {
         boolean rowMatch = (sourceTotal == targetTotal);
         Map<String, Object> metrics = new HashMap<>();
         for (String col : numericCols) {
-            String sumKey = "sum_" + col;
+            String avgKey = "avg_" + col;
             String maxKey = "max_" + col;
             String minKey = "min_" + col;
             
-            String sSum = sStat.get(sumKey) != null ? sStat.get(sumKey).toString() : "null";
-            String sMax = sStat.get(maxKey) != null ? sStat.get(maxKey).toString() : "null";
-            String sMin = sStat.get(minKey) != null ? sStat.get(minKey).toString() : "null";
+            String sAvg = sStat != null && sStat.get(avgKey) != null ? sStat.get(avgKey).toString() : "null";
+            String sMax = sStat != null && sStat.get(maxKey) != null ? sStat.get(maxKey).toString() : "null";
+            String sMin = sStat != null && sStat.get(minKey) != null ? sStat.get(minKey).toString() : "null";
             
-            String tSum = tStat.get(sumKey) != null ? tStat.get(sumKey).toString() : "null";
-            String tMax = tStat.get(maxKey) != null ? tStat.get(maxKey).toString() : "null";
-            String tMin = tStat.get(minKey) != null ? tStat.get(minKey).toString() : "null";
+            String tAvg = tStat != null && tStat.get(avgKey) != null ? tStat.get(avgKey).toString() : "null";
+            String tMax = tStat != null && tStat.get(maxKey) != null ? tStat.get(maxKey).toString() : "null";
+            String tMin = tStat != null && tStat.get(minKey) != null ? tStat.get(minKey).toString() : "null";
             
-            if (sSum.contains(".") && sSum.endsWith("0")) sSum = String.valueOf(Double.parseDouble(sSum));
-            if (tSum.contains(".") && tSum.endsWith("0")) tSum = String.valueOf(Double.parseDouble(tSum));
-            
-            boolean colMatch = sSum.equals(tSum) && sMax.equals(tMax) && sMin.equals(tMin);
+            boolean colMatch = isMetricEqual(sAvg, tAvg) && isMetricEqual(sMax, tMax) && isMetricEqual(sMin, tMin);
             if (!colMatch) rowMatch = false;
             
             Map<String, String> metricDetail = new HashMap<>();
-            metricDetail.put("sourceSum", sSum);
-            metricDetail.put("targetSum", tSum);
+            metricDetail.put("sourceAvg", sAvg);
+            metricDetail.put("targetAvg", tAvg);
             metricDetail.put("sourceMax", sMax);
             metricDetail.put("targetMax", tMax);
             metricDetail.put("sourceMin", sMin);
@@ -504,57 +552,111 @@ public class MigrationService {
         result.put("numericCols", numericCols);
         result.put("hasCustNo", false);
         
-        // Data Sampling (Up to 3 random rows from each)
+        // Data Sampling
         List<Map<String, Object>> sampleDetails = new ArrayList<>();
-        List<Map<String, Object>> sRows = sourceJdbcTemplate.queryForList("SELECT * FROM `" + tableName + "` LIMIT 3");
-        List<Map<String, Object>> tRows = targetJdbcTemplate.queryForList("SELECT * FROM `" + tempPrefix + "` LIMIT 3");
+        boolean sampleMatch = true;
         
-        for (int i = 0; i < Math.max(sRows.size(), tRows.size()); i++) {
+        List<String> pkColumns = sourceMapper.getPrimaryKeyColumns(tableName);
+        if (pkColumns != null && !pkColumns.isEmpty()) {
+            String pkColumn = pkColumns.get(0); // Use the first PK
+            List<Map<String, Object>> sRows = sourceMapper.getSampleData(tableName, 3);
+            if (!sRows.isEmpty()) {
+                List<Object> pkValues = sRows.stream().map(r -> r.get(pkColumn)).filter(v -> v != null).collect(Collectors.toList());
+                if (!pkValues.isEmpty()) {
+                    List<Map<String, Object>> tRows = targetMapper.getDataByPk(tempPrefix, pkColumn, pkValues);
+                    
+                    // Match them by PK
+                    for (Map<String, Object> sRow : sRows) {
+                        Object pkVal = sRow.get(pkColumn);
+                        Map<String, Object> tRow = tRows.stream().filter(r -> pkVal != null && pkVal.toString().equals(r.get(pkColumn) != null ? r.get(pkColumn).toString() : "")).findFirst().orElse(null);
+                        
+                        Map<String, Object> detail = new HashMap<>();
+                        detail.put("custNo", "主键: " + pkVal);
+                        detail.put("sourceData", sRow);
+                        detail.put("targetData", tRow);
+                        
+                        boolean isSampleRowMatch = false;
+                        if (tRow != null) {
+                            isSampleRowMatch = sRow.entrySet().stream().allMatch(e -> {
+                                Object tVal = tRow.get(e.getKey());
+                                return e.getValue() == null ? tVal == null : e.getValue().toString().equals(tVal != null ? tVal.toString() : "");
+                            });
+                        }
+                        detail.put("match", isSampleRowMatch);
+                        if (!isSampleRowMatch) sampleMatch = false;
+                        sampleDetails.add(detail);
+                    }
+                }
+            }
+        } else {
+            // No primary key, skip sample matching
             Map<String, Object> detail = new HashMap<>();
-            detail.put("custNo", "N/A (随机抽样)");
-            detail.put("sourceData", i < sRows.size() ? sRows.get(i) : null);
-            detail.put("targetData", i < tRows.size() ? tRows.get(i) : null);
-            detail.put("match", true); // Hard to correlate without PK, assume true for display
+            detail.put("custNo", "N/A (无主键，跳过)");
+            detail.put("sourceData", "由于源表无单一主键，已跳过数据级抽样比对。");
+            detail.put("targetData", "仅依靠上方的数据条数与聚合值来确认一致性。");
+            detail.put("match", true);
             sampleDetails.add(detail);
         }
         
-        result.put("sampleMatch", true); // rely on total match for full table
+        result.put("sampleMatch", sampleMatch);
         result.put("sampleDetails", sampleDetails);
         
         return result;
     }
 
-    public void commitMigration(String tableName, String tempPrefix, boolean sharding) {
+    @Async
+    public void commitMigrationAsync(String progressId, String tableName, String tempPrefix, boolean sharding) {
+        try {
+            commitMigrationInternal(progressId, tableName, tempPrefix, sharding);
+            progressService.completeTask(progressId, null, "正式迁移完成");
+        } catch (Exception e) {
+            progressService.failTask(progressId, e.getMessage());
+        }
+    }
+
+    private void commitMigrationInternal(String progressId, String tableName, String tempPrefix, boolean sharding) {
         if (sharding) {
             for (int i = 0; i < 100; i++) {
                 String tempTable = String.format("%s_%02d", tempPrefix, i);
                 String targetTable = String.format("%s_%02d", tableName, i);
                 commitSingleTable(tempTable, targetTable);
+                progressService.updateProgress(progressId, i, "正在合并目标分表数据... (" + i + "%)");
             }
         } else {
+            progressService.updateProgress(progressId, 50, "正在合并全表数据...");
             commitSingleTable(tempPrefix, tableName);
         }
     }
 
     private void commitSingleTable(String tempTable, String formalTable) {
-        List<Map<String, Object>> columns = getColumns(targetJdbcTemplate, tempTable);
+        List<Map<String, Object>> columns = targetMapper.getColumns(tempTable);
         if (columns.isEmpty()) return;
-        String cols = columns.stream().map(c -> "`" + c.get("COLUMN_NAME") + "`").collect(Collectors.joining(", "));
+        List<String> cols = columns.stream().map(c -> (String) c.get("COLUMN_NAME")).collect(Collectors.toList());
         
-        String sql = "INSERT INTO `" + formalTable + "` (" + cols + ") SELECT " + cols + " FROM `" + tempTable + "`";
-        targetJdbcTemplate.execute(sql);
-        
-        targetJdbcTemplate.execute("DROP TABLE `" + tempTable + "`");
+        targetMapper.insertSelect(formalTable, tempTable, cols);
+        targetMapper.dropTableIfExists(tempTable);
     }
 
     public void cleanupTempTables(String tempPrefix, boolean sharding) {
         if (sharding) {
             for (int i = 0; i < 100; i++) {
                 String tempTable = String.format("%s_%02d", tempPrefix, i);
-                targetJdbcTemplate.execute("DROP TABLE IF EXISTS `" + tempTable + "`");
+                targetMapper.dropTableIfExists(tempTable);
             }
         } else {
-            targetJdbcTemplate.execute("DROP TABLE IF EXISTS `" + tempPrefix + "`");
+            targetMapper.dropTableIfExists(tempPrefix);
+        }
+    }
+
+    private boolean isMetricEqual(String s1, String s2) {
+        if (s1.equals(s2)) return true;
+        if ("null".equals(s1) || "null".equals(s2)) return false;
+        try {
+            java.math.BigDecimal b1 = new java.math.BigDecimal(s1);
+            java.math.BigDecimal b2 = new java.math.BigDecimal(s2);
+            return b1.compareTo(b2) == 0;
+        } catch (Exception e) {
+            return false;
         }
     }
 }

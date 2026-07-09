@@ -1,12 +1,16 @@
 package com.oceanbase.migrator.config;
 
+import org.apache.ibatis.session.SqlSessionFactory;
+import org.mybatis.spring.SqlSessionFactoryBean;
+import org.mybatis.spring.SqlSessionTemplate;
+import org.mybatis.spring.annotation.MapperScan;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.jdbc.DataSourceBuilder;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.core.io.support.PathMatchingResourcePatternResolver;
 
 import javax.sql.DataSource;
 
@@ -26,13 +30,45 @@ public class DataSourceConfig {
         return DataSourceBuilder.create().build();
     }
 
-    @Bean(name = "sourceJdbcTemplate")
-    public JdbcTemplate sourceJdbcTemplate(@Qualifier("sourceDataSource") DataSource dataSource) {
-        return new JdbcTemplate(dataSource);
+    @Configuration
+    @MapperScan(basePackages = "com.oceanbase.migrator.mapper.source", sqlSessionTemplateRef = "sourceSqlSessionTemplate")
+    public static class SourceMyBatisConfig {
+        @Primary
+        @Bean(name = "sourceSqlSessionFactory")
+        public SqlSessionFactory sourceSqlSessionFactory(@Qualifier("sourceDataSource") DataSource dataSource) throws Exception {
+            SqlSessionFactoryBean bean = new SqlSessionFactoryBean();
+            bean.setDataSource(dataSource);
+            bean.setMapperLocations(new PathMatchingResourcePatternResolver().getResources("classpath:mapper/source/*.xml"));
+            org.apache.ibatis.session.Configuration configuration = new org.apache.ibatis.session.Configuration();
+            configuration.setCallSettersOnNulls(true);
+            bean.setConfiguration(configuration);
+            return bean.getObject();
+        }
+
+        @Primary
+        @Bean(name = "sourceSqlSessionTemplate")
+        public SqlSessionTemplate sourceSqlSessionTemplate(@Qualifier("sourceSqlSessionFactory") SqlSessionFactory sqlSessionFactory) {
+            return new SqlSessionTemplate(sqlSessionFactory);
+        }
     }
 
-    @Bean(name = "targetJdbcTemplate")
-    public JdbcTemplate targetJdbcTemplate(@Qualifier("targetDataSource") DataSource dataSource) {
-        return new JdbcTemplate(dataSource);
+    @Configuration
+    @MapperScan(basePackages = "com.oceanbase.migrator.mapper.target", sqlSessionTemplateRef = "targetSqlSessionTemplate")
+    public static class TargetMyBatisConfig {
+        @Bean(name = "targetSqlSessionFactory")
+        public SqlSessionFactory targetSqlSessionFactory(@Qualifier("targetDataSource") DataSource dataSource) throws Exception {
+            SqlSessionFactoryBean bean = new SqlSessionFactoryBean();
+            bean.setDataSource(dataSource);
+            bean.setMapperLocations(new PathMatchingResourcePatternResolver().getResources("classpath:mapper/target/*.xml"));
+            org.apache.ibatis.session.Configuration configuration = new org.apache.ibatis.session.Configuration();
+            configuration.setCallSettersOnNulls(true);
+            bean.setConfiguration(configuration);
+            return bean.getObject();
+        }
+
+        @Bean(name = "targetSqlSessionTemplate")
+        public SqlSessionTemplate targetSqlSessionTemplate(@Qualifier("targetSqlSessionFactory") SqlSessionFactory sqlSessionFactory) {
+            return new SqlSessionTemplate(sqlSessionFactory);
+        }
     }
 }
