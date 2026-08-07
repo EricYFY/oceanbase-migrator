@@ -508,20 +508,44 @@ public class MigrationService {
         
         List<String> pkColumns = sourceMapper.getPrimaryKeyColumns(tableName);
         if (pkColumns != null && !pkColumns.isEmpty()) {
-            String pkColumn = pkColumns.get(0); // Use the first PK
             List<Map<String, Object>> sRows = sourceMapper.getSampleData(tableName, 3);
             if (!sRows.isEmpty()) {
-                List<Object> pkValues = sRows.stream().map(r -> r.get(pkColumn)).filter(v -> v != null).collect(Collectors.toList());
-                if (!pkValues.isEmpty()) {
-                    List<Map<String, Object>> tRows = targetMapper.getDataByPk(tempPrefix, pkColumn, pkValues);
+                List<List<Object>> rowsPkValues = new ArrayList<>();
+                for (Map<String, Object> sRow : sRows) {
+                    List<Object> pkVals = new ArrayList<>();
+                    for (String pkCol : pkColumns) {
+                        pkVals.add(sRow.get(pkCol));
+                    }
+                    rowsPkValues.add(pkVals);
+                }
+
+                if (!rowsPkValues.isEmpty()) {
+                    List<Map<String, Object>> tRows = targetMapper.getDataByCompositePk(tempPrefix, pkColumns, rowsPkValues);
                     
+                    Map<String, Map<String, Object>> targetRowMap = new HashMap<>();
+                    for (Map<String, Object> tr : tRows) {
+                        StringBuilder sb = new StringBuilder();
+                        for (int i = 0; i < pkColumns.size(); i++) {
+                            if (i > 0) sb.append(" | ");
+                            Object v = tr.get(pkColumns.get(i));
+                            sb.append(v != null ? v.toString() : "NULL");
+                        }
+                        targetRowMap.put(sb.toString(), tr);
+                    }
+
                     // Match them by PK
                     for (Map<String, Object> sRow : sRows) {
-                        Object pkVal = sRow.get(pkColumn);
-                        Map<String, Object> tRow = tRows.stream().filter(r -> pkVal != null && pkVal.toString().equals(r.get(pkColumn) != null ? r.get(pkColumn).toString() : "")).findFirst().orElse(null);
+                        StringBuilder sb = new StringBuilder();
+                        for (int i = 0; i < pkColumns.size(); i++) {
+                            if (i > 0) sb.append(" | ");
+                            Object v = sRow.get(pkColumns.get(i));
+                            sb.append(v != null ? v.toString() : "NULL");
+                        }
+                        String keyStr = sb.toString();
+                        Map<String, Object> tRow = targetRowMap.get(keyStr);
                         
                         Map<String, Object> detail = new HashMap<>();
-                        detail.put("custNo", "主键: " + pkVal);
+                        detail.put("custNo", "主键: " + keyStr);
                         detail.put("sourceData", sRow);
                         detail.put("targetData", tRow);
                         

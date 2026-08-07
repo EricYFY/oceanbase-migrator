@@ -83,6 +83,24 @@
         ORDER BY ORDINAL_POSITION
     </select>
 
+    <select id="getFullTableData" resultType="map">
+        SELECT * FROM `${tableName}` LIMIT #{limit} OFFSET #{offset}
+    </select>
+
+    <select id="getDataByCompositePk" resultType="map">
+        SELECT * FROM `${tableName}` 
+        WHERE (
+        <foreach collection="pkColumns" item="col" separator=",">
+            `${col}`
+        </foreach>
+        ) IN 
+        <foreach collection="rowsPkValues" item="rowPk" open="(" separator="," close=")">
+            <foreach collection="rowPk" item="val" open="(" separator="," close=")">
+                #{val}
+            </foreach>
+        </foreach>
+    </select>
+
     <insert id="insertSelect">
         INSERT INTO `${targetTable}` (
         <foreach collection="columns" item="col" separator=",">
