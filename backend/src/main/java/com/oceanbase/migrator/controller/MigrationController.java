@@ -10,6 +10,7 @@ import org.springframework.web.bind.annotation.*;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 @RestController
@@ -21,19 +22,29 @@ public class MigrationController {
     private MigrationService migrationService;
 
     @Autowired
+    private com.oceanbase.migrator.service.EnvConfigService envConfigService;
+
+    @Autowired
     private ProgressService progressService;
 
-    @Value("${spring.datasource.source.jdbc-url}")
+    @Value("${spring.datasource.source.jdbc-url:}")
     private String sourceDbUrl;
 
-    @Value("${spring.datasource.target.jdbc-url}")
+    @Value("${spring.datasource.target.jdbc-url:}")
     private String targetDbUrl;
 
     @GetMapping("/db-urls")
     public ApiResponse<Map<String, String>> getDbUrls() {
         Map<String, String> urls = new HashMap<>();
-        urls.put("source", sourceDbUrl);
-        urls.put("target", targetDbUrl);
+        String currentEnvId = com.oceanbase.migrator.config.EnvContextHolder.getEnvId();
+        com.oceanbase.migrator.entity.EnvConfig config = envConfigService.getEnvById(currentEnvId);
+        if (config != null) {
+            urls.put("source", config.getSourceUrl());
+            urls.put("target", config.getTargetUrl());
+        } else {
+            urls.put("source", sourceDbUrl);
+            urls.put("target", targetDbUrl);
+        }
         return ApiResponse.success(urls);
     }
 
@@ -50,9 +61,9 @@ public class MigrationController {
     @GetMapping("/check-schema")
     public ApiResponse<Map<String, Object>> checkSchema(
             @RequestParam("tableName") String tableName,
-            @RequestParam("sharding") boolean sharding) {
+            @RequestParam(value = "taskId", required = false) String taskId) {
         try {
-            Map<String, Object> result = migrationService.checkSchema(tableName, sharding);
+            Map<String, Object> result = migrationService.checkSchema(tableName, taskId);
             return ApiResponse.success(result);
         } catch (Exception e) {
             return ApiResponse.error(e.getMessage());
@@ -71,25 +82,13 @@ public class MigrationController {
         }
     }
 
-    @PostMapping("/create-sharding-tables")
-    public ApiResponse<String> createShardingTables(
-            @RequestParam("tableName") String tableName) {
-        try {
-            migrationService.createShardingTables(tableName);
-            return ApiResponse.success("一键创建分表成功");
-        } catch (Exception e) {
-            return ApiResponse.error(e.getMessage());
-        }
-    }
-
     @PostMapping("/start-temp")
     public ApiResponse<String> startTemp(
             @RequestParam("taskId") String taskId,
-            @RequestParam("tableName") String tableName,
-            @RequestParam("sharding") boolean sharding) {
+            @RequestParam("tableName") String tableName) {
         String progressId = UUID.randomUUID().toString();
         progressService.initTask(progressId);
-        migrationService.startTempMigrationAsync(progressId, taskId, tableName, sharding);
+        migrationService.startTempMigrationAsync(progressId, taskId, tableName);
         return ApiResponse.success(progressId);
     }
 
@@ -98,23 +97,28 @@ public class MigrationController {
             @RequestParam("taskId") String taskId,
             @RequestParam("tableName") String tableName,
             @RequestParam("tempPrefix") String tempPrefix,
-            @RequestParam("sharding") boolean sharding,
             @RequestParam(value="verifyFields", required=false) List<String> verifyFields) {
         String progressId = UUID.randomUUID().toString();
         progressService.initTask(progressId);
-        migrationService.verifyMigrationAsync(progressId, taskId, tableName, tempPrefix, sharding, verifyFields);
+        migrationService.verifyMigrationAsync(progressId, taskId, tableName, tempPrefix, verifyFields);
         return ApiResponse.success(progressId);
     }
 
     @PostMapping("/commit")
     public ApiResponse<String> commitMigration(
+            @RequestParam(value = "taskId", required = false) String taskId,
             @RequestParam("tableName") String tableName,
-            @RequestParam("tempPrefix") String tempPrefix,
-            @RequestParam("sharding") boolean sharding) {
+            @RequestParam("tempPrefix") String tempPrefix) {
         String progressId = UUID.randomUUID().toString();
         progressService.initTask(progressId);
-        migrationService.commitMigrationAsync(progressId, tableName, tempPrefix, sharding);
+        migrationService.commitMigrationAsync(progressId, taskId, tableName, tempPrefix);
         return ApiResponse.success(progressId);
+    }
+
+    @GetMapping("/migrated-tables")
+    public ApiResponse<Set<String>> getMigratedTables(@RequestParam("taskId") String taskId) {
+        Set<String> tables = migrationService.getMigratedTables(taskId);
+        return ApiResponse.success(tables);
     }
 
     @GetMapping("/progress")
@@ -128,10 +132,9 @@ public class MigrationController {
 
     @PostMapping("/cleanup-temp")
     public ApiResponse<String> cleanupTemp(
-            @RequestParam("tempPrefix") String tempPrefix,
-            @RequestParam("sharding") boolean sharding) {
+            @RequestParam("tempPrefix") String tempPrefix) {
         try {
-            migrationService.cleanupTempTables(tempPrefix, sharding);
+            migrationService.cleanupTempTables(tempPrefix);
             return ApiResponse.success("Cleanup successful");
         } catch (Exception e) {
             return ApiResponse.error(e.getMessage());

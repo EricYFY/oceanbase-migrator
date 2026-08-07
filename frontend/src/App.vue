@@ -2,7 +2,16 @@
   <div class="app-container">
     <el-container>
       <el-header height="auto" class="header">
-        <h2>OceanBase Data Migration Tool</h2>
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+          <h2 style="margin: 0;">OceanBase Data Migration Tool</h2>
+          <div style="display: flex; align-items: center; gap: 10px;">
+            <span style="font-size: 14px; color: #606266; font-weight: 500;">当前环境:</span>
+            <el-select v-model="currentEnv" placeholder="请选择环境" @change="onEnvChange" style="width: 180px;">
+              <el-option v-for="env in envList" :key="env.envId" :label="`${env.envName} (${env.envId})`" :value="env.envId" />
+            </el-select>
+            <el-button type="primary" @click="openEnvManager">⚙️ 环境管理</el-button>
+          </div>
+        </div>
         <div style="font-size: 14px; color: #606266; margin-top: 10px; margin-bottom: 20px;">
           <div v-if="dbUrls.source"><el-tag size="small">源库</el-tag> <span style="font-family: monospace">{{ dbUrls.source }}</span></div>
           <div v-if="dbUrls.target" style="margin-top: 5px;"><el-tag size="small" type="success">目标库</el-tag> <span style="font-family: monospace">{{ dbUrls.target }}</span></div>
@@ -69,43 +78,49 @@
              <!-- Step 2: Schema Diff -->
              <div v-if="activeStep === 1">
                <el-form label-width="120px" class="mt-4">
-                 <el-form-item label="源表名称">
-                   <el-select v-model="tableName" placeholder="请选择源表" filterable style="width: 100%;">
-                     <el-option v-for="table in sourceTables" :key="table" :label="table" :value="table" />
-                   </el-select>
-                 </el-form-item>
-                 <el-form-item label="分表选项">
-                   <el-checkbox v-model="sharding" :disabled="schemaResult && schemaResult.hasCustNo === false">目标数据库需要分表 (00-99)</el-checkbox>
-                   <el-alert v-if="schemaResult && schemaResult.hasCustNo === false" title="该表不是客户的业务表(无CUST_NO字段)，将全表迁移，无法选择根据客户号分表。" type="warning" show-icon style="margin-top: 10px;" :closable="false" />
-                 </el-form-item>
+                  <el-form-item label="源表名称">
+                    <el-select v-model="tableName" placeholder="请选择源表" filterable style="width: 100%;">
+                      <el-option 
+                        v-for="table in sourceTables" 
+                        :key="table" 
+                        :label="migratedTables.includes(table) ? `${table} (已完成迁移)` : table" 
+                        :value="table"
+                      >
+                        <div style="display: flex; justify-content: space-between; align-items: center; width: 100%;">
+                          <span :style="{ fontWeight: migratedTables.includes(table) ? 'bold' : 'normal', color: migratedTables.includes(table) ? '#67C23A' : 'inherit' }">
+                            {{ table }}
+                          </span>
+                          <el-tag v-if="migratedTables.includes(table)" type="success" size="small" effect="dark">已迁移</el-tag>
+                        </div>
+                      </el-option>
+                    </el-select>
+                  </el-form-item>
                  <el-form-item>
                    <el-button type="primary" @click="checkSchema" :loading="checking">校验表结构</el-button>
                  </el-form-item>
                </el-form>
-               
-               <div v-if="schemaResult" class="mt-4">
-                 <el-alert
-                   v-if="schemaResult.canProceed"
-                   title="校验通过：表结构一致，或可直接追加数据"
+                              <div v-if="schemaResult" class="mt-4">
+                  <el-alert
+                    v-if="migratedTables.includes(tableName)"
+                    title="标注提示：当前选中的表在此任务 (批次) 中已完成过正式迁移！"
+                    type="success"
+                    show-icon
+                    style="margin-bottom: 12px;"
+                    :closable="false" />
+                  <el-alert
+                    v-if="schemaResult.canProceed"
+                   title="校验结果：表结构完全一致"
                    type="success"
                    show-icon />
                  <el-alert
                    v-else
-                   title="校验未通过：存在差异或表缺失，请处理"
+                   title="校验结果：存在表结构差异或目标表缺失。系统仍允许进行预迁移；若预迁移复制数据失败则无法执行正式迁移。"
                    type="warning"
                    show-icon />
 
-                 <div class="mt-4" style="font-weight: bold;">
-                   源表现有数据总量：{{ schemaResult.sourceDataCount }} 条
-                   <el-button 
-                     v-if="sharding && hasMissingTables" 
-                     type="primary" 
-                     style="margin-left: 20px;" 
-                     @click="createAllShardingTables" 
-                     :loading="creatingAll">
-                     一键创建缺失的分表
-                   </el-button>
-                 </div>
+                  <div class="mt-4" style="font-weight: bold;">
+                    源表现有数据总量：{{ schemaResult.sourceDataCount }} 条
+                  </div>
                  
                  <el-table :data="schemaResult.targetStatusList" border style="margin-top: 20px;">
                    <el-table-column prop="tableName" label="目标表名" width="180" />
@@ -136,9 +151,9 @@
                     </el-table-column>
                   </el-table>
 
-                  <!-- 单表模式下如发现表结构不一致，直接在下方自动展开详细差异对比区 -->
+                  <!-- 如发现表结构不一致，直接在下方自动展开详细差异对比区 -->
                   <el-card 
-                    v-if="!sharding && schemaResult.targetStatusList && schemaResult.targetStatusList[0] && schemaResult.targetStatusList[0].status !== 'MISSING' && schemaResult.targetStatusList[0].status !== 'MATCH'" 
+                    v-if="schemaResult.targetStatusList && schemaResult.targetStatusList[0] && schemaResult.targetStatusList[0].status !== 'MISSING' && schemaResult.targetStatusList[0].status !== 'MATCH'" 
                     class="mt-4" 
                     style="border: 1px solid #e6a23c;"
                   >
@@ -214,10 +229,9 @@
                   </el-card>
                  
                  <el-button 
-                   type="success" 
+                   type="primary" 
                    class="mt-4" 
-                   @click="nextStep" 
-                   :disabled="!schemaResult.canProceed">
+                   @click="nextStep">
                    下一步：预迁移
                  </el-button>
                </div>
@@ -228,6 +242,13 @@
                <div v-if="!tempPrefix">
                  <el-button type="primary" @click="startTempMigration" :loading="migrating">开始预迁移</el-button>
                  <p class="mt-2 text-gray">将源数据复制到目标端临时表中，不影响正式业务</p>
+                 <el-alert 
+                    v-if="tempErrorMsg" 
+                    :title="'预迁移失败，无法进行正式迁移！错误原因：' + tempErrorMsg" 
+                    type="error" 
+                    show-icon 
+                    style="margin-top: 15px;" 
+                    :closable="false" />
                </div>
                <div v-else>
                  <el-alert title="预迁移完成，准备校验数据" type="success" show-icon />
@@ -357,7 +378,8 @@
                  sub-title="所有数据已成功写入正式表，临时表已清理。"
                >
                  <template #extra>
-                   <el-button type="primary" @click="reset">发起新任务</el-button>
+                   <el-button type="success" size="large" @click="migrateAnotherTableSameBatch">同一批客户迁移其他表</el-button>
+                   <el-button type="primary" size="large" style="margin-left: 15px;" @click="reset">发起新任务 (重新录入客户)</el-button>
                  </template>
                </el-result>
                <div v-else class="text-center">
@@ -452,6 +474,8 @@
         <el-button type="primary" @click="showColumnDiffModal = false">关 闭</el-button>
       </template>
     </el-dialog>
+
+    <EnvManagerDialog ref="envManagerRef" @env-updated="onEnvListUpdated" />
   </div>
 </template>
 
@@ -460,6 +484,11 @@ import { ref, computed, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import axios from 'axios'
 import { UploadFilled } from '@element-plus/icons-vue'
+import EnvManagerDialog from './components/EnvManagerDialog.vue'
+
+const envManagerRef = ref(null)
+const currentEnv = ref(localStorage.getItem('X-Env-ID') || 'DEFAULT')
+const envList = ref([])
 
 const dbUrls = ref({ source: '', target: '' })
 const sourceTables = ref([])
@@ -472,7 +501,6 @@ const currentPage = ref(1)
 const pageSize = ref(10)
 
 const tableName = ref('')
-const sharding = ref(false)
 const checking = ref(false)
 const schemaResult = ref(null)
 const showColumnDiffModal = ref(false)
@@ -507,6 +535,9 @@ const getDiffRowClassName = ({ row }) => {
   if (row.diffType === 'TARGET_ONLY') return 'row-info'
   return ''
 }
+
+const tempErrorMsg = ref('')
+const migratedTables = ref([])
 const creatingAll = ref(false)
 
 const migrating = ref(false)
@@ -545,7 +576,43 @@ const fetchSourceTables = async () => {
   }
 }
 
+const openEnvManager = () => {
+  if (envManagerRef.value) {
+    envManagerRef.value.open()
+  }
+}
+
+const onEnvListUpdated = (list) => {
+  envList.value = list
+  if (list.length > 0 && !list.find(e => e.envId === currentEnv.value)) {
+    currentEnv.value = list[0].envId
+    localStorage.setItem('X-Env-ID', currentEnv.value)
+  }
+}
+
+const onEnvChange = (val) => {
+  localStorage.setItem('X-Env-ID', val)
+  currentEnv.value = val
+  fetchDbUrls()
+  fetchSourceTables()
+  if (schemaResult.value) {
+    checkSchema()
+  }
+}
+
+const fetchEnvs = async () => {
+  try {
+    const res = await axios.get('/oceanbase-migrator/api/env/list')
+    if (res.data.code === 200) {
+      onEnvListUpdated(res.data.data || [])
+    }
+  } catch (e) {
+    console.error('Failed to fetch environment list')
+  }
+}
+
 onMounted(() => {
+  fetchEnvs()
   fetchDbUrls()
   fetchSourceTables()
 })
@@ -595,12 +662,41 @@ const nextStep = () => {
 const reset = () => {
   activeStep.value = 0
   taskId.value = ''
+  totalCustomers.value = 0
+  customerList.value = []
   tableName.value = ''
-  sharding.value = false
   schemaResult.value = null
   tempPrefix.value = ''
+  verifyFields.value = []
   verifyResult.value = null
   commitSuccess.value = false
+  tempErrorMsg.value = ''
+  migratedTables.value = []
+}
+
+const fetchMigratedTables = async () => {
+  if (!taskId.value) return
+  try {
+    const res = await axios.get('/oceanbase-migrator/api/migration/migrated-tables', {
+      params: { taskId: taskId.value }
+    })
+    if (res.data.code === 200) {
+      migratedTables.value = res.data.data || []
+    }
+  } catch (e) {}
+}
+
+const migrateAnotherTableSameBatch = () => {
+  activeStep.value = 1
+  tableName.value = ''
+  schemaResult.value = null
+  tempPrefix.value = ''
+  verifyFields.value = []
+  verifyResult.value = null
+  commitSuccess.value = false
+  tempErrorMsg.value = ''
+  fetchMigratedTables()
+  ElMessage.info('已保留当前客户批次，请选择需要迁移的下一张表')
 }
 
 const checkSchema = async () => {
@@ -611,13 +707,10 @@ const checkSchema = async () => {
   checking.value = true
   try {
     const res = await axios.get(`/oceanbase-migrator/api/migration/check-schema`, {
-      params: { tableName: tableName.value, sharding: sharding.value }
+      params: { tableName: tableName.value, taskId: taskId.value }
     })
     if (res.data.code === 200) {
       schemaResult.value = res.data.data
-      if (schemaResult.value.hasCustNo === false) {
-        sharding.value = false
-      }
       ElMessage.success('校验完成')
     } else {
       ElMessage.error(res.data.message)
@@ -665,24 +758,6 @@ const createTable = async (targetTableName) => {
   }
 }
 
-const createAllShardingTables = async () => {
-  creatingAll.value = true
-  try {
-    const res = await axios.post(`/oceanbase-migrator/api/migration/create-sharding-tables`, null, {
-      params: { tableName: tableName.value }
-    })
-    if (res.data.code === 200) {
-      ElMessage.success('一键创建分表成功')
-      checkSchema()
-    } else {
-      ElMessage.error(res.data.message)
-    }
-  } catch (e) {
-    ElMessage.error('请求失败')
-  } finally {
-    creatingAll.value = false
-  }
-}
 
 const currentProgress = ref(0)
 const currentMessage = ref('')
@@ -727,24 +802,28 @@ const startPolling = (progressId, onSuccess, onError, onFinally) => {
 
 const startTempMigration = async () => {
   migrating.value = true
+  tempErrorMsg.value = ''
   try {
     const res = await axios.post(`/oceanbase-migrator/api/migration/start-temp`, null, {
-      params: { taskId: taskId.value, tableName: tableName.value, sharding: sharding.value }
+      params: { taskId: taskId.value, tableName: tableName.value }
     })
     if (res.data.code === 200) {
       startPolling(res.data.data, (resultData) => {
         tempPrefix.value = resultData
         ElMessage.success('预迁移成功')
       }, (errMsg) => {
+        tempErrorMsg.value = errMsg
         ElMessage.error(errMsg)
       }, () => {
         migrating.value = false
       })
     } else {
+      tempErrorMsg.value = res.data.message
       ElMessage.error(res.data.message)
       migrating.value = false
     }
   } catch (e) {
+    tempErrorMsg.value = e.message || '预迁移请求失败'
     ElMessage.error('预迁移请求失败')
     migrating.value = false
   }
@@ -758,7 +837,6 @@ const verifyMigration = async () => {
         taskId: taskId.value, 
         tableName: tableName.value, 
         tempPrefix: tempPrefix.value, 
-        sharding: sharding.value,
         verifyFields: verifyFields.value.join(',')
       }
     })
@@ -785,11 +863,14 @@ const commitMigration = async () => {
   committing.value = true
   try {
     const res = await axios.post(`/oceanbase-migrator/api/migration/commit`, null, {
-      params: { tableName: tableName.value, tempPrefix: tempPrefix.value, sharding: sharding.value }
+      params: { taskId: taskId.value, tableName: tableName.value, tempPrefix: tempPrefix.value }
     })
     if (res.data.code === 200) {
       startPolling(res.data.data, () => {
         commitSuccess.value = true
+        if (!migratedTables.value.includes(tableName.value)) {
+          migratedTables.value.push(tableName.value)
+        }
         ElMessage.success('正式迁移完成！')
       }, (errMsg) => {
         ElMessage.error(errMsg)
@@ -810,7 +891,7 @@ const cleanupAndReset = async () => {
   cleaningUp.value = true
   try {
     const res = await axios.post(`/oceanbase-migrator/api/migration/cleanup-temp`, null, {
-      params: { tempPrefix: tempPrefix.value, sharding: sharding.value }
+      params: { tempPrefix: tempPrefix.value }
     })
     if (res.data.code === 200) {
       ElMessage.success('已清理临时表')

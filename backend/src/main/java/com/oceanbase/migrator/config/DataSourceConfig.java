@@ -1,33 +1,76 @@
 package com.oceanbase.migrator.config;
 
+import com.oceanbase.migrator.service.EnvConfigService;
 import org.apache.ibatis.session.SqlSessionFactory;
 import org.mybatis.spring.SqlSessionFactoryBean;
 import org.mybatis.spring.SqlSessionTemplate;
 import org.mybatis.spring.annotation.MapperScan;
 import org.springframework.beans.factory.annotation.Qualifier;
-import org.springframework.boot.context.properties.ConfigurationProperties;
-import org.springframework.boot.jdbc.DataSourceBuilder;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
 import org.springframework.core.io.support.PathMatchingResourcePatternResolver;
+import org.springframework.jdbc.datasource.lookup.AbstractRoutingDataSource;
 
 import javax.sql.DataSource;
+import java.util.HashMap;
 
 @Configuration
 public class DataSourceConfig {
 
+    public static class SourceRoutingDataSource extends AbstractRoutingDataSource {
+        public SourceRoutingDataSource() {
+            setTargetDataSources(new HashMap<>());
+        }
+
+        @Override
+        public void afterPropertiesSet() {
+            try {
+                super.afterPropertiesSet();
+            } catch (IllegalArgumentException ignored) {}
+        }
+
+        @Override
+        protected Object determineCurrentLookupKey() {
+            String envId = EnvContextHolder.getEnvId();
+            if (envId == null || envId.trim().isEmpty()) {
+                return EnvConfigService.DEFAULT_ENV_ID + "_source";
+            }
+            return envId.trim() + "_source";
+        }
+    }
+
+    public static class TargetRoutingDataSource extends AbstractRoutingDataSource {
+        public TargetRoutingDataSource() {
+            setTargetDataSources(new HashMap<>());
+        }
+
+        @Override
+        public void afterPropertiesSet() {
+            try {
+                super.afterPropertiesSet();
+            } catch (IllegalArgumentException ignored) {}
+        }
+
+        @Override
+        protected Object determineCurrentLookupKey() {
+            String envId = EnvContextHolder.getEnvId();
+            if (envId == null || envId.trim().isEmpty()) {
+                return EnvConfigService.DEFAULT_ENV_ID + "_target";
+            }
+            return envId.trim() + "_target";
+        }
+    }
+
     @Primary
     @Bean(name = "sourceDataSource")
-    @ConfigurationProperties(prefix = "spring.datasource.source")
-    public DataSource sourceDataSource() {
-        return DataSourceBuilder.create().build();
+    public SourceRoutingDataSource sourceDataSource() {
+        return new SourceRoutingDataSource();
     }
 
     @Bean(name = "targetDataSource")
-    @ConfigurationProperties(prefix = "spring.datasource.target")
-    public DataSource targetDataSource() {
-        return DataSourceBuilder.create().build();
+    public TargetRoutingDataSource targetDataSource() {
+        return new TargetRoutingDataSource();
     }
 
     @Configuration

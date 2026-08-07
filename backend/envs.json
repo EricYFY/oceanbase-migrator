@@ -1,0 +1,12 @@
+[ {
+  "envId" : "DEFAULT",
+  "envName" : "默认环境",
+  "sourceUrl" : "jdbc:mysql://127.0.0.1:2881/sit_ebpm_ebbe_global",
+  "sourceUsername" : "root",
+  "sourcePassword" : "NJcb@1234.",
+  "sourceDriver" : "com.mysql.cj.jdbc.Driver",
+  "targetUrl" : "jdbc:mysql://127.0.0.1:2881/sit2_ebpm_ebbe_global",
+  "targetUsername" : "root",
+  "targetPassword" : "NJcb@1234.",
+  "targetDriver" : "com.mysql.cj.jdbc.Driver"
+} ]

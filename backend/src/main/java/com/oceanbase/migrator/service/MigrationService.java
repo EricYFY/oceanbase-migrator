@@ -7,6 +7,7 @@ import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 @Service
@@ -21,11 +22,32 @@ public class MigrationService {
     @Autowired
     private ProgressService progressService;
 
+    private final Map<String, Set<String>> taskMigratedTablesMap = new ConcurrentHashMap<>();
+
     public List<String> getSourceTables() {
         return sourceMapper.getSourceTables();
     }
 
-    public Map<String, Object> checkSchema(String tableName, boolean sharding) {
+    public void recordMigratedTable(String taskId, String tableName) {
+        if (taskId != null && tableName != null) {
+            taskMigratedTablesMap.computeIfAbsent(taskId, k -> ConcurrentHashMap.newKeySet()).add(tableName);
+        }
+    }
+
+    public Set<String> getMigratedTables(String taskId) {
+        if (taskId == null) return Collections.emptySet();
+        return taskMigratedTablesMap.getOrDefault(taskId, Collections.emptySet());
+    }
+
+    public Map<String, Object> checkSchema(String tableName, String taskId) {
+        Map<String, Object> result = checkSchema(tableName);
+        if (taskId != null) {
+            result.put("isMigrated", getMigratedTables(taskId).contains(tableName));
+        }
+        return result;
+    }
+
+    public Map<String, Object> checkSchema(String tableName) {
         Map<String, Object> result = new HashMap<>();
 
         // 1. Check source table
@@ -37,18 +59,10 @@ public class MigrationService {
         String sourceDdl = ddlMap != null ? (String) ddlMap.get("Create Table") : null;
         Long sourceDataCount = sourceMapper.getTableRowCount(tableName);
 
-        // 2. Check target tables
+        // 2. Check target table
         List<Map<String, Object>> targetStatusList = new ArrayList<>();
-        if (sharding) {
-            for (int i = 0; i < 100; i++) {
-                String targetTableName = String.format("%s_%02d", tableName, i);
-                targetStatusList.add(checkSingleTargetTable(sourceColumns, targetTableName));
-            }
-        } else {
-            targetStatusList.add(checkSingleTargetTable(sourceColumns, tableName));
-        }
+        targetStatusList.add(checkSingleTargetTable(sourceColumns, tableName));
 
-        // Aggregate overall status
         boolean canProceed = true;
         for (Map<String, Object> st : targetStatusList) {
             String s = (String) st.get("status");
@@ -188,47 +202,22 @@ public class MigrationService {
         }
     }
 
-    public void createShardingTables(String tableName) {
-        Map<String, Object> ddlMap = sourceMapper.getCreateTableDdl(tableName);
-        String sourceDdl = ddlMap != null ? (String) ddlMap.get("Create Table") : null;
-        if (sourceDdl == null) {
-            throw new RuntimeException("源数据库中不存在表：" + tableName);
-        }
-        for (int i = 0; i < 100; i++) {
-            String targetTableName = String.format("%s_%02d", tableName, i);
-            String targetDdl = sourceDdl.replaceFirst("CREATE TABLE `?" + tableName + "`?", "CREATE TABLE `" + targetTableName + "`");
-            try {
-                targetMapper.dropTableIfExists(targetTableName);
-                targetMapper.executeDdl(targetDdl);
-            } catch (Exception e) {
-                throw new RuntimeException("Failed to create sharding table " + targetTableName + ": " + e.getMessage());
-            }
-        }
-    }
-
-    @Async
-    public void startTempMigrationAsync(String progressId, String taskId, String tableName, boolean sharding) {
+    public void startTempMigrationAsync(String progressId, String taskId, String tableName) {
         try {
-            String tempPrefix = startTempMigrationInternal(progressId, taskId, tableName, sharding);
+            String tempPrefix = startTempMigrationInternal(progressId, taskId, tableName);
             progressService.completeTask(progressId, tempPrefix, "预迁移成功");
         } catch (Exception e) {
             progressService.failTask(progressId, e.getMessage());
         }
     }
 
-    private String startTempMigrationInternal(String progressId, String taskId, String tableName, boolean sharding) {
+    private String startTempMigrationInternal(String progressId, String taskId, String tableName) {
         String tempPrefix = "temp_" + tableName + "_" + taskId.substring(0, 8);
         
-        // 1. Create temp tables
+        // 1. Create temp table
         List<Map<String, Object>> columnsInfo = sourceMapper.getColumns(tableName);
         List<String> columns = columnsInfo.stream().map(c -> (String) c.get("COLUMN_NAME")).collect(Collectors.toList());
-        if (sharding) {
-            for (int i = 0; i < 100; i++) {
-                createOrRecreateTable(tableName, String.format("%s_%02d", tempPrefix, i));
-            }
-        } else {
-            createOrRecreateTable(tableName, tempPrefix);
-        }
+        createOrRecreateTable(tableName, tempPrefix);
         
         // 2. Fetch customers and copy data
         boolean hasCustNo = columnsInfo.stream().anyMatch(c -> "CUST_NO".equalsIgnoreCase((String) c.get("COLUMN_NAME")));
@@ -246,20 +235,7 @@ public class MigrationService {
                 int percent = (int) (10 + ((double) offset / totalCount) * 80);
                 progressService.updateProgress(progressId, percent, "正在迁移客户数据: 已处理 " + offset + " 个");
                 
-                if (sharding) {
-                    Map<String, List<String>> shardingMap = new HashMap<>();
-                    for (String custNo : custNos) {
-                        String suffix = custNo.length() >= 2 ? custNo.substring(custNo.length() - 2) : String.format("%02d", Integer.parseInt(custNo));
-                        shardingMap.computeIfAbsent(suffix, k -> new ArrayList<>()).add(custNo);
-                    }
-                    
-                    for (Map.Entry<String, List<String>> entry : shardingMap.entrySet()) {
-                        String targetTempTable = tempPrefix + "_" + entry.getKey();
-                        copyData(tableName, targetTempTable, entry.getValue(), columns);
-                    }
-                } else {
-                    copyData(tableName, tempPrefix, custNos, columns);
-                }
+                copyData(tableName, tempPrefix, custNos, columns);
                 offset += pageSize;
             }
         } else {
@@ -272,8 +248,6 @@ public class MigrationService {
                 
                 progressService.updateProgress(progressId, (int)(10 + (offset % 80)), "正在迁移全表数据: 已处理 " + offset + " 条");
                 
-                String targetTempTable = tempPrefix; // sharding is false if !hasCustNo
-                
                 List<List<Object>> rowsArgs = new ArrayList<>();
                 for (Map<String, Object> row : rows) {
                     List<Object> args = new ArrayList<>();
@@ -282,7 +256,7 @@ public class MigrationService {
                     }
                     rowsArgs.add(args);
                 }
-                targetMapper.batchInsert(targetTempTable, columns, rowsArgs);
+                targetMapper.batchInsert(tempPrefix, columns, rowsArgs);
                 offset += pageSize;
             }
         }
@@ -308,16 +282,16 @@ public class MigrationService {
     }
 
     @Async
-    public void verifyMigrationAsync(String progressId, String taskId, String tableName, String tempPrefix, boolean sharding, List<String> verifyFields) {
+    public void verifyMigrationAsync(String progressId, String taskId, String tableName, String tempPrefix, List<String> verifyFields) {
         try {
-            Map<String, Object> result = verifyMigrationInternal(progressId, taskId, tableName, tempPrefix, sharding, verifyFields);
+            Map<String, Object> result = verifyMigrationInternal(progressId, taskId, tableName, tempPrefix, verifyFields);
             progressService.completeTask(progressId, result, "校验成功");
         } catch (Exception e) {
             progressService.failTask(progressId, e.getMessage());
         }
     }
 
-    private Map<String, Object> verifyMigrationInternal(String progressId, String taskId, String tableName, String tempPrefix, boolean sharding, List<String> verifyFields) {
+    private Map<String, Object> verifyMigrationInternal(String progressId, String taskId, String tableName, String tempPrefix, List<String> verifyFields) {
         Map<String, Object> result = new HashMap<>();
         progressService.updateProgress(progressId, 10, "正在获取字段信息...");
         
@@ -336,7 +310,6 @@ public class MigrationService {
         
         List<String> sampleCustNos = sourceMapper.getTaskCustomerNos(taskId, 1000000, 0); // Get all task cust nos to compare
         if (sampleCustNos.isEmpty()) {
-             // Handle empty correctly
              sampleCustNos = new ArrayList<>();
              sampleCustNos.add("-1"); // Dummy
         }
@@ -345,22 +318,8 @@ public class MigrationService {
         List<Map<String, Object>> sourceStats = sourceMapper.verifyMigrationAggregate(tableName, numericCols, sampleCustNos);
         List<Map<String, Object>> targetStats = new ArrayList<>();
 
-        if (sharding) {
-            for (int i = 0; i < 100; i++) {
-                String tempTable = String.format("%s_%02d", tempPrefix, i);
-                try {
-                    List<Map<String, Object>> ts = targetMapper.verifyMigrationAggregate(tempTable, numericCols, sampleCustNos);
-                    if (ts != null) targetStats.addAll(ts);
-                } catch(Exception e) {} // table might not exist
-                
-                if (i % 10 == 0) {
-                    progressService.updateProgress(progressId, 30 + (i / 2), "正在聚合目标分表数据... (" + i + "%)");
-                }
-            }
-        } else {
-            List<Map<String, Object>> ts = targetMapper.verifyMigrationAggregate(tempPrefix, numericCols, sampleCustNos);
-            if (ts != null) targetStats.addAll(ts);
-        }
+        List<Map<String, Object>> ts = targetMapper.verifyMigrationAggregate(tempPrefix, numericCols, sampleCustNos);
+        if (ts != null) targetStats.addAll(ts);
         
         progressService.updateProgress(progressId, 85, "正在进行最后的数据校验核对...");
         
@@ -456,19 +415,10 @@ public class MigrationService {
             
             // Target row
             Map<String, Object> tRow = null;
-            if (sharding) {
-                String suffix = cNo.length() >= 2 ? cNo.substring(cNo.length() - 2) : String.format("%02d", Integer.parseInt(cNo));
-                String targetTempTable = tempPrefix + "_" + suffix;
-                try {
-                    List<Map<String, Object>> tRows = targetMapper.getDataByCustNos(targetTempTable, sc);
-                    if (!tRows.isEmpty()) tRow = tRows.get(0);
-                } catch(Exception e) {}
-            } else {
-                try {
-                    List<Map<String, Object>> tRows = targetMapper.getDataByCustNos(tempPrefix, sc);
-                    if (!tRows.isEmpty()) tRow = tRows.get(0);
-                } catch(Exception e) {}
-            }
+            try {
+                List<Map<String, Object>> tRows = targetMapper.getDataByCustNos(tempPrefix, sc);
+                if (!tRows.isEmpty()) tRow = tRows.get(0);
+            } catch(Exception e) {}
             detail.put("targetData", tRow);
             
             // Compare
@@ -605,27 +555,19 @@ public class MigrationService {
     }
 
     @Async
-    public void commitMigrationAsync(String progressId, String tableName, String tempPrefix, boolean sharding) {
+    public void commitMigrationAsync(String progressId, String taskId, String tableName, String tempPrefix) {
         try {
-            commitMigrationInternal(progressId, tableName, tempPrefix, sharding);
+            commitMigrationInternal(progressId, tableName, tempPrefix);
+            recordMigratedTable(taskId, tableName);
             progressService.completeTask(progressId, null, "正式迁移完成");
         } catch (Exception e) {
             progressService.failTask(progressId, e.getMessage());
         }
     }
 
-    private void commitMigrationInternal(String progressId, String tableName, String tempPrefix, boolean sharding) {
-        if (sharding) {
-            for (int i = 0; i < 100; i++) {
-                String tempTable = String.format("%s_%02d", tempPrefix, i);
-                String targetTable = String.format("%s_%02d", tableName, i);
-                commitSingleTable(tempTable, targetTable);
-                progressService.updateProgress(progressId, i, "正在合并目标分表数据... (" + i + "%)");
-            }
-        } else {
-            progressService.updateProgress(progressId, 50, "正在合并全表数据...");
-            commitSingleTable(tempPrefix, tableName);
-        }
+    private void commitMigrationInternal(String progressId, String tableName, String tempPrefix) {
+        progressService.updateProgress(progressId, 50, "正在合并全表数据...");
+        commitSingleTable(tempPrefix, tableName);
     }
 
     private void commitSingleTable(String tempTable, String formalTable) {
@@ -637,15 +579,8 @@ public class MigrationService {
         targetMapper.dropTableIfExists(tempTable);
     }
 
-    public void cleanupTempTables(String tempPrefix, boolean sharding) {
-        if (sharding) {
-            for (int i = 0; i < 100; i++) {
-                String tempTable = String.format("%s_%02d", tempPrefix, i);
-                targetMapper.dropTableIfExists(tempTable);
-            }
-        } else {
-            targetMapper.dropTableIfExists(tempPrefix);
-        }
+    public void cleanupTempTables(String tempPrefix) {
+        targetMapper.dropTableIfExists(tempPrefix);
     }
 
     private boolean isMetricEqual(String s1, String s2) {
