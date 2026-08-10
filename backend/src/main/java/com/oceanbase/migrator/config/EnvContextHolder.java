@@ -1,7 +1,7 @@
 package com.oceanbase.migrator.config;
 
 public class EnvContextHolder {
-    private static final ThreadLocal<String> CONTEXT_HOLDER = new ThreadLocal<>();
+    private static final ThreadLocal<String> CONTEXT_HOLDER = new InheritableThreadLocal<>();
 
     public static void setEnvId(String envId) {
         CONTEXT_HOLDER.set(envId);

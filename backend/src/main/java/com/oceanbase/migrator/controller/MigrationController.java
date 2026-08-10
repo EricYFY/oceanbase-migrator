@@ -87,8 +87,9 @@ public class MigrationController {
             @RequestParam("taskId") String taskId,
             @RequestParam("tableName") String tableName) {
         String progressId = UUID.randomUUID().toString();
+        String envId = com.oceanbase.migrator.config.EnvContextHolder.getEnvId();
         progressService.initTask(progressId);
-        migrationService.startTempMigrationAsync(progressId, taskId, tableName);
+        migrationService.startTempMigrationAsync(progressId, taskId, tableName, envId);
         return ApiResponse.success(progressId);
     }
 
@@ -99,8 +100,9 @@ public class MigrationController {
             @RequestParam("tempPrefix") String tempPrefix,
             @RequestParam(value="verifyFields", required=false) List<String> verifyFields) {
         String progressId = UUID.randomUUID().toString();
+        String envId = com.oceanbase.migrator.config.EnvContextHolder.getEnvId();
         progressService.initTask(progressId);
-        migrationService.verifyMigrationAsync(progressId, taskId, tableName, tempPrefix, verifyFields);
+        migrationService.verifyMigrationAsync(progressId, taskId, tableName, tempPrefix, verifyFields, envId);
         return ApiResponse.success(progressId);
     }
 
@@ -110,8 +112,9 @@ public class MigrationController {
             @RequestParam("tableName") String tableName,
             @RequestParam("tempPrefix") String tempPrefix) {
         String progressId = UUID.randomUUID().toString();
+        String envId = com.oceanbase.migrator.config.EnvContextHolder.getEnvId();
         progressService.initTask(progressId);
-        migrationService.commitMigrationAsync(progressId, taskId, tableName, tempPrefix);
+        migrationService.commitMigrationAsync(progressId, taskId, tableName, tempPrefix, envId);
         return ApiResponse.success(progressId);
     }
 

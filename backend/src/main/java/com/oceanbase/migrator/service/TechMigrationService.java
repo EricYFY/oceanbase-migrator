@@ -229,7 +229,13 @@ public class TechMigrationService {
                 }
                 rowsArgs.add(args);
             }
-            targetMapper.batchInsert(tableName, columns, rowsArgs);
+            // Sub-batch insert (max 500 rows per SQL statement)
+            int subBatchSize = 500;
+            for (int i = 0; i < rowsArgs.size(); i += subBatchSize) {
+                int end = Math.min(i + subBatchSize, rowsArgs.size());
+                List<List<Object>> subList = rowsArgs.subList(i, end);
+                targetMapper.batchInsert(tableName, columns, subList);
+            }
             offset += pageSize;
             totalCopied += rows.size();
         }
@@ -238,6 +244,23 @@ public class TechMigrationService {
         res.put("tableName", tableName);
         res.put("totalCopied", totalCopied);
         res.put("status", "SUCCESS");
+        return res;
+    }
+
+    public Map<String, Object> createTableOnly(String tableName) {
+        Map<String, Object> ddlMap = sourceMapper.getCreateTableDdl(tableName);
+        String sourceDdl = ddlMap != null ? (String) ddlMap.get("Create Table") : null;
+        if (sourceDdl == null) {
+            throw new RuntimeException("无法获取源库表 DDL：" + tableName);
+        }
+
+        targetMapper.dropTableIfExists(tableName);
+        targetMapper.executeDdl(sourceDdl);
+
+        Map<String, Object> res = new HashMap<>();
+        res.put("tableName", tableName);
+        res.put("status", "SUCCESS");
+        res.put("message", "建表成功（空表）");
         return res;
     }
 }

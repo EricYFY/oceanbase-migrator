@@ -22,6 +22,7 @@
              class="upload-demo"
              drag
              action="/oceanbase-migrator/api/customer/upload"
+             :headers="uploadHeaders"
              :on-success="handleUploadSuccess"
              :on-error="handleUploadError"
            >
@@ -257,60 +258,51 @@
            
            <div v-if="verifyResult" class="mt-4" style="margin-top: 20px;">
              <h3>校验报告</h3>
-             <el-alert
-               v-if="verifyResult.isTotalMatch && verifyResult.allMatch"
-               title="校验通过：所有客户数据量及数值字段均一致"
-               type="success"
-               show-icon
-               class="mb-4" />
-             <el-alert
-               v-else
-               title="校验未通过：数据存在差异，请查看下方报告"
-               type="error"
-               show-icon
-               class="mb-4" />
-
              <el-descriptions border :column="2" style="margin-top: 15px;">
-               <el-descriptions-item label="源表客户数据总量">{{ verifyResult.sourceTotal }}</el-descriptions-item>
-               <el-descriptions-item label="临时表数据总量">{{ verifyResult.targetTotal }}</el-descriptions-item>
-               <el-descriptions-item label="总量对比">
-                 <el-tag :type="verifyResult.isTotalMatch ? 'success' : 'danger'">
-                   {{ verifyResult.isTotalMatch ? '一致' : '不一致' }}
-                 </el-tag>
-               </el-descriptions-item>
-               <el-descriptions-item label="明细校验">
-                 <el-tag :type="verifyResult.allMatch ? 'success' : 'danger'">
-                   {{ verifyResult.allMatch ? '完全一致' : '存在差异' }}
-                 </el-tag>
-               </el-descriptions-item>
-               <el-descriptions-item label="随机抽样校验">
-                 <el-tag :type="verifyResult.sampleMatch ? 'success' : 'danger'">
-                   {{ verifyResult.sampleMatch ? '一致' : '存在差异' }}
-                 </el-tag>
-               </el-descriptions-item>
-             </el-descriptions>
-             
-             <h4 class="mt-4" style="margin-top: 20px;">{{ verifyResult.hasCustNo ? '抽样数据比对详情 (随机抽取最多3名客户，展示单行全字段)' : '抽样数据详情 (无 CUST_NO 时随机抽取展示)' }}</h4>
-             <el-table :data="verifyResult.sampleDetails" border class="mt-2" style="width: 100%;">
-               <el-table-column prop="custNo" label="客户号" width="150" align="center" />
-               <el-table-column label="源库数据 (JSON)">
-                 <template #default="scope">
-                   <pre style="margin: 0; font-size: 12px; white-space: pre-wrap;">{{ JSON.stringify(scope.row.sourceData, null, 2) }}</pre>
-                 </template>
-               </el-table-column>
-               <el-table-column label="目标临时库数据 (JSON)">
-                 <template #default="scope">
-                   <pre style="margin: 0; font-size: 12px; white-space: pre-wrap;">{{ JSON.stringify(scope.row.targetData, null, 2) }}</pre>
-                 </template>
-               </el-table-column>
-               <el-table-column label="匹配状态" width="100" align="center">
-                 <template #default="scope">
-                   <el-tag :type="scope.row.match ? 'success' : 'danger'">
-                     {{ scope.row.match ? '一致' : '不一致' }}
-                   </el-tag>
-                 </template>
-               </el-table-column>
-             </el-table>
+                <el-descriptions-item label="源表客户数据总量">{{ verifyResult.sourceTotal }}</el-descriptions-item>
+                <el-descriptions-item label="临时表数据总量">{{ verifyResult.targetTotal }}</el-descriptions-item>
+                <el-descriptions-item label="总量对比">
+                  <el-tag :type="verifyResult.isTotalMatch ? 'success' : 'danger'">
+                    {{ verifyResult.isTotalMatch ? '一致' : '不一致' }}
+                  </el-tag>
+                </el-descriptions-item>
+                <el-descriptions-item label="全量客户比对">
+                  <el-tag :type="verifyResult.sampleMatch ? 'success' : 'danger'">
+                    {{ verifyResult.sampleMatch ? '全量客户完全一致' : '存在差异' }}
+                  </el-tag>
+                </el-descriptions-item>
+              </el-descriptions>
+              
+              <h4 class="mt-4" style="margin-top: 20px;">{{ verifyResult.hasCustNo ? '全量客户数据明细对比 (包含本次任务中所有的客户)' : '全表数据明细对比' }}</h4>
+              <el-table :data="paginatedSampleDetails" border class="mt-2" style="width: 100%;">
+                <el-table-column prop="custNo" label="客户号 / 关联键" width="180" align="center" />
+                <el-table-column label="源库数据 (JSON)">
+                  <template #default="scope">
+                    <pre style="margin: 0; font-size: 12px; white-space: pre-wrap; max-height: 150px; overflow-y: auto;">{{ JSON.stringify(scope.row.sourceData, null, 2) }}</pre>
+                  </template>
+                </el-table-column>
+                <el-table-column label="目标临时库数据 (JSON)">
+                  <template #default="scope">
+                    <pre style="margin: 0; font-size: 12px; white-space: pre-wrap; max-height: 150px; overflow-y: auto;">{{ JSON.stringify(scope.row.targetData, null, 2) }}</pre>
+                  </template>
+                </el-table-column>
+                <el-table-column label="匹配状态" width="100" align="center">
+                  <template #default="scope">
+                    <el-tag :type="scope.row.match ? 'success' : 'danger'">
+                      {{ scope.row.match ? '一致' : '不一致' }}
+                    </el-tag>
+                  </template>
+                </el-table-column>
+              </el-table>
+              <div style="display: flex; justify-content: flex-end; margin-top: 10px;" v-if="verifyResult.sampleDetails && verifyResult.sampleDetails.length > 10">
+                <el-pagination
+                  v-model:current-page="samplePage"
+                  v-model:page-size="samplePageSize"
+                  :page-sizes="[10, 20, 50, 100]"
+                  layout="total, sizes, prev, pager, next, jumper"
+                  :total="verifyResult.sampleDetails.length"
+                />
+              </div>
              
              <h4 class="mt-4" style="margin-top: 20px;">全量聚合校验详情 (针对数值字段)</h4>
              <el-table :data="verifyResult.detailedReport" border class="mt-2" max-height="400">
@@ -483,6 +475,13 @@ const customerList = ref([])
 const currentPage = ref(1)
 const pageSize = ref(10)
 
+const uploadHeaders = computed(() => {
+  const envId = localStorage.getItem('X-Env-ID') || 'DEFAULT'
+  return {
+    'X-Env-ID': envId
+  }
+})
+
 const tableName = ref('')
 const checking = ref(false)
 const schemaResult = ref(null)
@@ -503,6 +502,14 @@ const tempPrefix = ref('')
 
 const verifying = ref(false)
 const verifyResult = ref(null)
+const samplePage = ref(1)
+const samplePageSize = ref(10)
+
+const paginatedSampleDetails = computed(() => {
+  if (!verifyResult.value || !verifyResult.value.sampleDetails) return []
+  const start = (samplePage.value - 1) * samplePageSize.value
+  return verifyResult.value.sampleDetails.slice(start, start + samplePageSize.value)
+})
 
 const committing = ref(false)
 const commitSuccess = ref(false)

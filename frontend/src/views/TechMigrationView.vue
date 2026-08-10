@@ -78,9 +78,14 @@
 
         <el-table :data="checkResults" border style="width: 100%;">
           <el-table-column prop="tableName" label="表名称" min-width="180" show-overflow-tooltip style="font-family: monospace; font-weight: 600;" />
-          <el-table-column prop="pkColumn" label="匹配主键" width="130" align="center">
+          <el-table-column prop="pkColumn" label="匹配主键" min-width="220" show-overflow-tooltip align="center">
             <template #default="{ row }">
-              <el-tag size="small" type="info">{{ row.pkColumn || '(无主键)' }}</el-tag>
+              <span v-if="!row.pkColumn || row.pkColumn === '(无显式主键)' || row.pkColumn === '(无主键)'" style="color: #909399; font-size: 12px;">(无显式主键)</span>
+              <div v-else style="display: flex; flex-wrap: wrap; gap: 4px; justify-content: center; align-items: center;">
+                <el-tag v-for="(col, idx) in row.pkColumn.split(' + ')" :key="idx" size="small" type="info" effect="plain" style="font-family: monospace; font-weight: 600;">
+                  {{ col }}
+                </el-tag>
+              </div>
             </template>
           </el-table-column>
           <el-table-column prop="sourceCount" label="源库数据量" width="120" align="center">
@@ -120,18 +125,28 @@
               </span>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="260" fixed="right" align="center">
+          <el-table-column label="操作" width="310" fixed="right" align="center">
             <template #default="{ row }">
               <!-- 目标表缺失 -->
-              <el-button
-                v-if="row.status === 'MISSING'"
-                type="primary"
-                size="small"
-                :loading="migratingTable === row.tableName"
-                @click="migrateSingleTable(row.tableName)"
-              >
-                全量迁移
-              </el-button>
+              <template v-if="row.status === 'MISSING'">
+                <el-button
+                  type="primary"
+                  size="small"
+                  :loading="migratingTable === row.tableName"
+                  @click="migrateSingleTable(row.tableName)"
+                >
+                  全量迁移
+                </el-button>
+                <el-button
+                  type="primary"
+                  plain
+                  size="small"
+                  :loading="creatingTableOnlyName === row.tableName"
+                  @click="createTableOnly(row.tableName)"
+                >
+                  只建表，不迁移
+                </el-button>
+              </template>
 
               <!-- 数据一致 -->
               <template v-else-if="row.status === 'MATCH'">
@@ -143,6 +158,15 @@
                   @click="confirmReMigrate(row.tableName)"
                 >
                   重新全量覆盖
+                </el-button>
+                <el-button
+                  type="warning"
+                  plain
+                  size="small"
+                  :loading="creatingTableOnlyName === row.tableName"
+                  @click="confirmCreateTableOnly(row.tableName)"
+                >
+                  只建表，不迁移
                 </el-button>
               </template>
 
@@ -162,6 +186,15 @@
                   @click="migrateSingleTable(row.tableName)"
                 >
                   全量覆盖迁移
+                </el-button>
+                <el-button
+                  type="warning"
+                  plain
+                  size="small"
+                  :loading="creatingTableOnlyName === row.tableName"
+                  @click="confirmCreateTableOnly(row.tableName)"
+                >
+                  只建表，不迁移
                 </el-button>
               </template>
             </template>
@@ -241,6 +274,7 @@ const selectedTables = ref([])
 const verifying = ref(false)
 const checkResults = ref([])
 const migratingTable = ref('')
+const creatingTableOnlyName = ref('')
 const batchMigrating = ref(false)
 
 const showDiffModal = ref(false)
@@ -371,6 +405,40 @@ const migrateBatchAllNeed = async () => {
 const openDiffModal = (row) => {
   currentDiffRow.value = row
   showDiffModal.value = true
+}
+
+const createTableOnly = async (tableName) => {
+  creatingTableOnlyName.value = tableName
+  try {
+    const res = await axios.post(`${API_BASE}/create-table-only?tableName=${tableName}`)
+    if (res.data.code === 200) {
+      ElMessage.success(`表 [${tableName}] 已在目标库成功创建表结构（空表）！`)
+      // 重新校验该表状态
+      const singleRes = await axios.post(`${API_BASE}/verify-tables`, [tableName])
+      if (singleRes.data.code === 200 && singleRes.data.data.length > 0) {
+        const idx = checkResults.value.findIndex(r => r.tableName === tableName)
+        if (idx !== -1) {
+          checkResults.value[idx] = singleRes.data.data[0]
+        }
+      }
+    } else {
+      ElMessage.error(res.data.message || '建表失败')
+    }
+  } catch (e) {
+    ElMessage.error('建表请求异常')
+  } finally {
+    creatingTableOnlyName.value = ''
+  }
+}
+
+const confirmCreateTableOnly = (tableName) => {
+  ElMessageBox.confirm(`确定要在目标库重新创建表 [${tableName}] 的空表结构吗？（注：若目标库已存在该表，表内已有数据将被清空）`, '只建表确认', {
+    confirmButtonText: '确定建表',
+    cancelButtonText: '取消',
+    type: 'warning'
+  }).then(() => {
+    createTableOnly(tableName)
+  }).catch(() => {})
 }
 
 const migrateSingleTableFromModal = async () => {

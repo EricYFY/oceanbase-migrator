@@ -27,54 +27,55 @@ public class CustomerController {
 
     @PostMapping("/upload")
     public ApiResponse<Map<String, Object>> uploadCustomerList(@RequestParam("file") MultipartFile file) {
-        if (file.isEmpty()) {
-            return ApiResponse.error("File is empty");
+        if (file == null || file.isEmpty()) {
+            return ApiResponse.error("上传的文件为空，请重新选择文件");
         }
 
         String taskId = UUID.randomUUID().toString().replace("-", "");
         
-        // Ensure the tracking table exists in the source database
-        createTrackingTableIfNotExists();
+        try {
+            // Ensure the tracking table exists in the source database
+            createTrackingTableIfNotExists();
 
-        List<Map<String, String>> batchArgs = new ArrayList<>();
-        int count = 0;
-        try (Reader reader = new InputStreamReader(file.getInputStream());
-             CSVParser csvParser = new CSVParser(reader, CSVFormat.DEFAULT)) {
+            List<Map<String, String>> batchArgs = new ArrayList<>();
+            int count = 0;
+            try (Reader reader = new InputStreamReader(file.getInputStream());
+                 CSVParser csvParser = new CSVParser(reader, CSVFormat.DEFAULT)) {
 
-            for (CSVRecord csvRecord : csvParser) {
-                // Assuming the first column is CUST_NO
-                if (csvRecord.size() > 0) {
-                    String custNo = csvRecord.get(0).trim();
-                    if (!custNo.isEmpty()) {
-                        Map<String, String> item = new HashMap<>();
-                        item.put("taskId", taskId);
-                        item.put("custNo", custNo);
-                        batchArgs.add(item);
-                        count++;
+                for (CSVRecord csvRecord : csvParser) {
+                    if (csvRecord.size() > 0) {
+                        String custNo = csvRecord.get(0).trim();
+                        if (!custNo.isEmpty()) {
+                            Map<String, String> item = new HashMap<>();
+                            item.put("taskId", taskId);
+                            item.put("custNo", custNo);
+                            batchArgs.add(item);
+                            count++;
+                        }
+                    }
+                    
+                    if (batchArgs.size() >= 1000) {
+                        insertBatch(batchArgs);
+                        batchArgs.clear();
                     }
                 }
-                
-                // Batch insert every 1000 records
-                if (batchArgs.size() >= 1000) {
+                if (!batchArgs.isEmpty()) {
                     insertBatch(batchArgs);
-                    batchArgs.clear();
                 }
-            }
-            // Insert remaining
-            if (!batchArgs.isEmpty()) {
-                insertBatch(batchArgs);
+
+            } catch (Exception e) {
+                return ApiResponse.error("解析或保存文件记录失败: " + e.getMessage());
             }
 
+            Map<String, Object> result = new HashMap<>();
+            result.put("taskId", taskId);
+            result.put("totalCustomers", count);
+
+            return ApiResponse.success(result);
         } catch (Exception e) {
             e.printStackTrace();
-            return ApiResponse.error("Failed to parse and save file: " + e.getMessage());
+            return ApiResponse.error("文件上传处理失败: " + e.getMessage());
         }
-
-        Map<String, Object> result = new HashMap<>();
-        result.put("taskId", taskId);
-        result.put("totalCustomers", count);
-
-        return ApiResponse.success(result);
     }
 
     @GetMapping("/list")

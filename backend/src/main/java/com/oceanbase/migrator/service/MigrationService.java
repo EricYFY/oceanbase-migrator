@@ -2,6 +2,7 @@ package com.oceanbase.migrator.service;
 
 import com.oceanbase.migrator.mapper.source.SourceMapper;
 import com.oceanbase.migrator.mapper.target.TargetMapper;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
@@ -10,6 +11,7 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
+@Slf4j
 @Service
 public class MigrationService {
 
@@ -202,12 +204,19 @@ public class MigrationService {
         }
     }
 
-    public void startTempMigrationAsync(String progressId, String taskId, String tableName) {
+    @Async
+    public void startTempMigrationAsync(String progressId, String taskId, String tableName, String envId) {
+        if (envId != null && !envId.trim().isEmpty()) {
+            com.oceanbase.migrator.config.EnvContextHolder.setEnvId(envId);
+        }
         try {
             String tempPrefix = startTempMigrationInternal(progressId, taskId, tableName);
             progressService.completeTask(progressId, tempPrefix, "预迁移成功");
         } catch (Exception e) {
+            log.error("预迁移异步任务抛出异常", e);
             progressService.failTask(progressId, e.getMessage());
+        } finally {
+            com.oceanbase.migrator.config.EnvContextHolder.clear();
         }
     }
 
@@ -256,7 +265,13 @@ public class MigrationService {
                     }
                     rowsArgs.add(args);
                 }
-                targetMapper.batchInsert(tempPrefix, columns, rowsArgs);
+                // Sub-batch insert (max 500 rows per SQL statement)
+                int subBatchSize = 500;
+                for (int i = 0; i < rowsArgs.size(); i += subBatchSize) {
+                    int end = Math.min(i + subBatchSize, rowsArgs.size());
+                    List<List<Object>> subList = rowsArgs.subList(i, end);
+                    targetMapper.batchInsert(tempPrefix, columns, subList);
+                }
                 offset += pageSize;
             }
         }
@@ -278,16 +293,29 @@ public class MigrationService {
             }
             rowsArgs.add(args);
         }
-        targetMapper.batchInsert(targetTable, columns, rowsArgs);
+        
+        // Sub-batch insert (max 500 rows per SQL statement) to prevent PacketTooBigException
+        int subBatchSize = 500;
+        for (int i = 0; i < rowsArgs.size(); i += subBatchSize) {
+            int end = Math.min(i + subBatchSize, rowsArgs.size());
+            List<List<Object>> subList = rowsArgs.subList(i, end);
+            targetMapper.batchInsert(targetTable, columns, subList);
+        }
     }
 
     @Async
-    public void verifyMigrationAsync(String progressId, String taskId, String tableName, String tempPrefix, List<String> verifyFields) {
+    public void verifyMigrationAsync(String progressId, String taskId, String tableName, String tempPrefix, List<String> verifyFields, String envId) {
+        if (envId != null && !envId.trim().isEmpty()) {
+            com.oceanbase.migrator.config.EnvContextHolder.setEnvId(envId);
+        }
         try {
             Map<String, Object> result = verifyMigrationInternal(progressId, taskId, tableName, tempPrefix, verifyFields);
             progressService.completeTask(progressId, result, "校验成功");
         } catch (Exception e) {
+            log.error("数据校验异步任务抛出异常", e);
             progressService.failTask(progressId, e.getMessage());
+        } finally {
+            com.oceanbase.migrator.config.EnvContextHolder.clear();
         }
     }
 
@@ -396,41 +424,36 @@ public class MigrationService {
         result.put("allMatch", allMatch);
         result.put("numericCols", numericCols);
         
-        // Data Sampling (Up to 3 customers)
-        List<String> threeCustNos = sourceMapper.getTaskCustomerNos(taskId, 3, 0);
+        // 全量客户数据对比 (对本次任务中的所有客户逐一对比数据行与状态)
+        List<String> allCustNos = sourceMapper.getTaskCustomerNos(taskId, 1000000, 0);
         
         List<Map<String, Object>> sampleDetails = new ArrayList<>();
         boolean sampleMatch = true;
         
-        for (String cNo : threeCustNos) {
+        for (String cNo : allCustNos) {
             Map<String, Object> detail = new HashMap<>();
             detail.put("custNo", cNo);
             
-            // Source row
-            List<String> sc = new ArrayList<>();
-            sc.add(cNo);
+            List<String> sc = Collections.singletonList(cNo);
             List<Map<String, Object>> sRows = sourceMapper.getDataByCustNos(tableName, sc);
-            Map<String, Object> sRow = sRows.isEmpty() ? null : sRows.get(0);
-            detail.put("sourceData", sRow);
-            
-            // Target row
-            Map<String, Object> tRow = null;
+            List<Map<String, Object>> tRows = new ArrayList<>();
             try {
-                List<Map<String, Object>> tRows = targetMapper.getDataByCustNos(tempPrefix, sc);
-                if (!tRows.isEmpty()) tRow = tRows.get(0);
-            } catch(Exception e) {}
-            detail.put("targetData", tRow);
+                tRows = targetMapper.getDataByCustNos(tempPrefix, sc);
+            } catch(Exception ignored) {}
             
-            // Compare
-            boolean rowMatch = false;
-            final Map<String, Object> finalTRow = tRow;
-            if (sRow != null && finalTRow != null) {
+            detail.put("sourceCount", sRows.size());
+            detail.put("targetCount", tRows.size());
+            detail.put("sourceData", sRows.isEmpty() ? null : sRows.get(0));
+            detail.put("targetData", tRows.isEmpty() ? null : tRows.get(0));
+            
+            boolean rowMatch = (sRows.size() == tRows.size());
+            if (rowMatch && !sRows.isEmpty()) {
+                Map<String, Object> sRow = sRows.get(0);
+                Map<String, Object> tRow = tRows.get(0);
                 rowMatch = sRow.entrySet().stream().allMatch(e -> {
-                    Object tVal = finalTRow.get(e.getKey());
+                    Object tVal = tRow.get(e.getKey());
                     return e.getValue() == null ? tVal == null : e.getValue().toString().equals(tVal != null ? tVal.toString() : "");
                 });
-            } else if (sRow == null && finalTRow == null) {
-                rowMatch = true;
             }
             detail.put("match", rowMatch);
             if (!rowMatch) sampleMatch = false;
@@ -579,13 +602,19 @@ public class MigrationService {
     }
 
     @Async
-    public void commitMigrationAsync(String progressId, String taskId, String tableName, String tempPrefix) {
+    public void commitMigrationAsync(String progressId, String taskId, String tableName, String tempPrefix, String envId) {
+        if (envId != null && !envId.trim().isEmpty()) {
+            com.oceanbase.migrator.config.EnvContextHolder.setEnvId(envId);
+        }
         try {
             commitMigrationInternal(progressId, tableName, tempPrefix);
             recordMigratedTable(taskId, tableName);
             progressService.completeTask(progressId, null, "正式迁移完成");
         } catch (Exception e) {
+            log.error("正式迁移合并异步任务抛出异常", e);
             progressService.failTask(progressId, e.getMessage());
+        } finally {
+            com.oceanbase.migrator.config.EnvContextHolder.clear();
         }
     }
 

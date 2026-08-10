@@ -60,4 +60,13 @@ public class TechMigrationController {
             return ApiResponse.error(e.getMessage());
         }
     }
+
+    @PostMapping("/create-table-only")
+    public ApiResponse<Map<String, Object>> createTableOnly(@RequestParam("tableName") String tableName) {
+        try {
+            return ApiResponse.success(techMigrationService.createTableOnly(tableName));
+        } catch (Exception e) {
+            return ApiResponse.error(e.getMessage());
+        }
+    }
 }
