@@ -20,4 +20,7 @@ public interface SourceMapper {
     List<String> getTaskCustomerListPaginated(@Param("taskId") String taskId, @Param("limit") int limit, @Param("offset") int offset);
     Long getTaskCustomersCount(@Param("taskId") String taskId);
     List<String> getPrimaryKeyColumns(@Param("tableName") String tableName);
+    List<Map<String, Object>> getDataByAssociatedCustNos(@Param("tableName") String tableName, @Param("assocTable") String assocTable, @Param("custNos") List<String> custNos);
+    List<Map<String, Object>> verifyAssociatedMigrationAggregate(@Param("tableName") String tableName, @Param("assocTable") String assocTable, @Param("verifyFields") List<String> verifyFields, @Param("custNos") List<String> custNos);
+    Long getAssociatedSourceDataCount(@Param("tableName") String tableName, @Param("assocTable") String assocTable, @Param("taskId") String taskId);
 }

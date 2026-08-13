@@ -18,4 +18,6 @@ public interface TargetMapper {
     List<Map<String, Object>> getFullTableData(@Param("tableName") String tableName, @Param("limit") int limit, @Param("offset") long offset);
     List<Map<String, Object>> getDataByCompositePk(@Param("tableName") String tableName, @Param("pkColumns") List<String> pkColumns, @Param("rowsPkValues") List<List<Object>> rowsPkValues);
     void insertSelect(@Param("targetTable") String targetTable, @Param("sourceTable") String sourceTable, @Param("columns") List<String> columns);
+    List<Map<String, Object>> getAllSubTablesColumns(@Param("prefix") String prefix);
+    List<Map<String, Object>> getAllSubTablesRows(@Param("prefix") String prefix);
 }

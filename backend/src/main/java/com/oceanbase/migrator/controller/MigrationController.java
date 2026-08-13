@@ -61,9 +61,10 @@ public class MigrationController {
     @GetMapping("/check-schema")
     public ApiResponse<Map<String, Object>> checkSchema(
             @RequestParam("tableName") String tableName,
-            @RequestParam(value = "taskId", required = false) String taskId) {
+            @RequestParam(value = "taskId", required = false) String taskId,
+            @RequestParam(value = "isSharded", defaultValue = "false") boolean isSharded) {
         try {
-            Map<String, Object> result = migrationService.checkSchema(tableName, taskId);
+            Map<String, Object> result = migrationService.checkSchema(tableName, taskId, isSharded);
             return ApiResponse.success(result);
         } catch (Exception e) {
             return ApiResponse.error(e.getMessage());
@@ -82,14 +83,26 @@ public class MigrationController {
         }
     }
 
+    @PostMapping("/batch-create-sharded-tables")
+    public ApiResponse<String> batchCreateShardedTables(
+            @RequestParam("sourceTableName") String sourceTableName) {
+        try {
+            migrationService.batchCreateShardedTables(sourceTableName);
+            return ApiResponse.success("All 100 sharded tables created successfully");
+        } catch (Exception e) {
+            return ApiResponse.error(e.getMessage());
+        }
+    }
+
     @PostMapping("/start-temp")
     public ApiResponse<String> startTemp(
             @RequestParam("taskId") String taskId,
-            @RequestParam("tableName") String tableName) {
+            @RequestParam("tableName") String tableName,
+            @RequestParam(value = "isSharded", defaultValue = "false") boolean isSharded) {
         String progressId = UUID.randomUUID().toString();
         String envId = com.oceanbase.migrator.config.EnvContextHolder.getEnvId();
         progressService.initTask(progressId);
-        migrationService.startTempMigrationAsync(progressId, taskId, tableName, envId);
+        migrationService.startTempMigrationAsync(progressId, taskId, tableName, isSharded, envId);
         return ApiResponse.success(progressId);
     }
 
@@ -98,11 +111,12 @@ public class MigrationController {
             @RequestParam("taskId") String taskId,
             @RequestParam("tableName") String tableName,
             @RequestParam("tempPrefix") String tempPrefix,
-            @RequestParam(value="verifyFields", required=false) List<String> verifyFields) {
+            @RequestParam(value="verifyFields", required=false) List<String> verifyFields,
+            @RequestParam(value = "isSharded", defaultValue = "false") boolean isSharded) {
         String progressId = UUID.randomUUID().toString();
         String envId = com.oceanbase.migrator.config.EnvContextHolder.getEnvId();
         progressService.initTask(progressId);
-        migrationService.verifyMigrationAsync(progressId, taskId, tableName, tempPrefix, verifyFields, envId);
+        migrationService.verifyMigrationAsync(progressId, taskId, tableName, tempPrefix, verifyFields, isSharded, envId);
         return ApiResponse.success(progressId);
     }
 
@@ -110,11 +124,12 @@ public class MigrationController {
     public ApiResponse<String> commitMigration(
             @RequestParam(value = "taskId", required = false) String taskId,
             @RequestParam("tableName") String tableName,
-            @RequestParam("tempPrefix") String tempPrefix) {
+            @RequestParam("tempPrefix") String tempPrefix,
+            @RequestParam(value = "isSharded", defaultValue = "false") boolean isSharded) {
         String progressId = UUID.randomUUID().toString();
         String envId = com.oceanbase.migrator.config.EnvContextHolder.getEnvId();
         progressService.initTask(progressId);
-        migrationService.commitMigrationAsync(progressId, taskId, tableName, tempPrefix, envId);
+        migrationService.commitMigrationAsync(progressId, taskId, tableName, tempPrefix, isSharded, envId);
         return ApiResponse.success(progressId);
     }
 

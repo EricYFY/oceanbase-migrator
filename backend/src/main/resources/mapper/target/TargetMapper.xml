@@ -113,4 +113,17 @@
         FROM `${sourceTable}`
     </insert>
 
+    <select id="getAllSubTablesColumns" resultType="map">
+        SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE
+        FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME LIKE CONCAT(#{prefix}, '_%')
+        ORDER BY TABLE_NAME, ORDINAL_POSITION
+    </select>
+
+    <select id="getAllSubTablesRows" resultType="map">
+        SELECT TABLE_NAME as table_name_val, TABLE_ROWS as record_count
+        FROM information_schema.TABLES
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME LIKE CONCAT(#{prefix}, '_%')
+    </select>
+
 </mapper>
