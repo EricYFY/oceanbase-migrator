@@ -576,18 +576,40 @@
     </el-dialog>
 
     <!-- 客户号列表查看 Modal -->
-    <el-dialog v-model="showCustomerListModal" title="本次任务关联的客户号列表" width="500px">
-      <el-alert :title="`任务ID: ${taskId} | 共 ${totalCustomers} 位客户`" type="info" :closable="false" style="margin-bottom: 15px;" />
-      <el-table :data="customerList" border style="width: 100%;">
-        <el-table-column type="index" label="序号" width="80" align="center" />
-        <el-table-column prop="cust_no" label="客户号 (CUST_NO)" align="center" />
+    <el-dialog v-model="showCustomerListModal" title="👥 导入客户名单详情" width="800px" destroy-on-close>
+      <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px 18px; margin-bottom: 16px; display: flex; justify-content: space-between; align-items: center;">
+        <div style="display: flex; align-items: center; gap: 15px;">
+          <span style="font-size: 14px; color: #475569;">
+            任务批次: <code style="color: #3b82f6; font-weight: 600; font-size: 13px;">{{ taskId }}</code>
+          </span>
+          <el-tag type="success" size="small" effect="plain" style="font-weight: 600;">
+            共解析 {{ totalCustomers }} 位客户
+          </el-tag>
+        </div>
+        <span style="font-size: 12px; color: #94a3b8;">每批次建议 5000 客户左右</span>
+      </div>
+
+      <el-table :data="customerList" border style="width: 100%;" max-height="450">
+        <el-table-column type="index" label="序号" width="90" align="center" />
+        <el-table-column prop="cust_no" label="客户号 (CUST_NO)" align="center">
+          <template #default="scope">
+            <span style="font-family: monospace; font-size: 15px; font-weight: 600; color: #1e293b; letter-spacing: 0.5px;">
+              {{ scope.row.cust_no || scope.row }}
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column label="状态 / 归属" width="160" align="center">
+          <template #default>
+            <el-tag size="small" type="info">待迁移/校验批次</el-tag>
+          </template>
+        </el-table-column>
       </el-table>
-      <div style="display: flex; justify-content: center; margin-top: 15px;">
+      <div style="display: flex; justify-content: flex-end; margin-top: 18px;">
         <el-pagination
           v-model:current-page="currentPage"
           v-model:page-size="pageSize"
           :page-sizes="[10, 20, 50, 100]"
-          layout="total, sizes, prev, pager, next"
+          layout="total, sizes, prev, pager, next, jumper"
           :total="totalCustomers"
           @size-change="handleSizeChange"
           @current-change="handleCurrentChange"

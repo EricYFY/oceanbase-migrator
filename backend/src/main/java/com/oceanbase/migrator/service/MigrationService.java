@@ -815,8 +815,8 @@ public class MigrationService {
 
     private String buildRowPkKey(Map<String, Object> row, List<String> pkCols) {
         if (row == null) return "";
+        StringBuilder sb = new StringBuilder();
         if (pkCols != null && !pkCols.isEmpty()) {
-            StringBuilder sb = new StringBuilder();
             for (String pk : pkCols) {
                 Object val = row.get(pk);
                 if (val == null) {
@@ -827,14 +827,13 @@ public class MigrationService {
                         }
                     }
                 }
-                sb.append(val != null ? val.toString().trim() : "null").append("_");
+                sb.append(pk.toUpperCase()).append("=").append(val != null ? val.toString().trim() : "null").append(";");
             }
             return sb.toString();
         }
-        StringBuilder sb = new StringBuilder();
         for (Map.Entry<String, Object> entry : row.entrySet()) {
             if (!"_MIGRATION_CUST_NO".equalsIgnoreCase(entry.getKey())) {
-                sb.append(entry.getKey()).append("=").append(entry.getValue()).append(";");
+                sb.append(entry.getKey().toUpperCase()).append("=").append(entry.getValue() != null ? entry.getValue().toString().trim() : "null").append(";");
             }
         }
         return sb.toString();
@@ -1039,4 +1038,392 @@ public class MigrationService {
             return false;
         }
     }
+
+    // ==========================================
+    // 校验迁移结果 (Verify Migration Results)
+    // ==========================================
+    private final Map<String, List<Map<String, Object>>> verificationDetailsCache = new ConcurrentHashMap<>();
+    private final Map<String, List<Map<String, Object>>> schemaDetailsCache = new ConcurrentHashMap<>();
+    private final Map<String, Map<String, Object>> shardedSchemaDetailsCache = new ConcurrentHashMap<>();
+
+    @Async
+    public void startVerifyResultAsync(String progressId, String taskId, List<String> tableNames, String envId) {
+        if (envId != null && !envId.trim().isEmpty()) {
+            com.oceanbase.migrator.config.EnvContextHolder.setEnvId(envId);
+        }
+        try {
+            List<Map<String, Object>> tableResults = new ArrayList<>();
+            int totalTables = tableNames.size();
+            progressService.updateProgress(progressId, 5, String.format("准备开始核验，共勾选 %d 张表...", totalTables));
+
+            List<String> allCustNos = sourceMapper.getTaskCustomerNos(taskId, 1000000, 0);
+            if (allCustNos == null || allCustNos.isEmpty()) {
+                throw new RuntimeException("当前任务未解析到任何客户号，无法执行核验！");
+            }
+
+            int processedCount = 0;
+            for (String tableName : tableNames) {
+                processedCount++;
+                int curPct = 5 + (int) (((double) (processedCount - 1) / totalTables) * 90);
+                progressService.updateProgress(progressId, curPct, String.format("正在核验表 [%s] (%d/%d)...", tableName, processedCount, totalTables));
+
+                Map<String, Object> tableResult = verifySingleTableResult(progressId, taskId, tableName, allCustNos);
+                tableResults.add(tableResult);
+            }
+
+            progressService.completeTask(progressId, tableResults, "所有表核验完成");
+        } catch (Exception e) {
+            log.error("核验迁移结果异步任务抛出异常", e);
+            progressService.failTask(progressId, "核验失败: " + e.getMessage());
+        } finally {
+            com.oceanbase.migrator.config.EnvContextHolder.clear();
+        }
+    }
+
+    private Map<String, Object> verifySingleTableResult(String progressId, String taskId, String tableName, List<String> allCustNos) {
+        Map<String, Object> result = new HashMap<>();
+        result.put("tableName", tableName);
+        boolean isTbspData = "tbsp_data".equalsIgnoreCase(tableName);
+        result.put("isTbspData", isTbspData);
+
+        // 1. 表结构核验 (Schema Check)
+        List<Map<String, Object>> sourceColumns = sourceMapper.getColumns(tableName);
+        if (sourceColumns == null || sourceColumns.isEmpty()) {
+            result.put("schemaStatus", "SOURCE_MISSING");
+            result.put("schemaMessage", "源库中不存在此表");
+            result.put("dataStatus", "NOT_CHECKED");
+            return result;
+        }
+
+        List<String> sourceColNames = sourceColumns.stream()
+                .map(c -> (String) c.get("COLUMN_NAME"))
+                .filter(Objects::nonNull)
+                .collect(Collectors.toList());
+
+        boolean isSchemaMatch;
+        List<Map<String, Object>> schemaDiffList = new ArrayList<>();
+        Map<String, Object> shardedSchemaSummary = new HashMap<>();
+
+        if (isTbspData) {
+            // 特殊表 tbsp_data: 校验 100 张分表 tbsp_data_00 ~ tbsp_data_99
+            List<Map<String, Object>> allTargetCols = new ArrayList<>();
+            try {
+                allTargetCols = targetMapper.getAllSubTablesColumns(tableName);
+            } catch (Exception e) {
+                log.warn("获取 tbsp_data 分表列信息失败", e);
+            }
+
+            Map<String, List<Map<String, Object>>> subTableColsMap = new HashMap<>();
+            for (Map<String, Object> col : allTargetCols) {
+                String tName = (String) col.get("TABLE_NAME");
+                if (tName != null) {
+                    subTableColsMap.computeIfAbsent(tName, k -> new ArrayList<>()).add(col);
+                }
+            }
+
+            int matchSubCount = 0;
+            int missingSubCount = 0;
+            int diffSubCount = 0;
+            List<Map<String, Object>> subTableDetails = new ArrayList<>();
+
+            for (int i = 0; i < 100; i++) {
+                String subTableName = String.format("%s_%02d", tableName, i);
+                List<Map<String, Object>> tCols = subTableColsMap.get(subTableName);
+
+                Map<String, Object> subSt = new HashMap<>();
+                subSt.put("subTableName", subTableName);
+
+                if (tCols == null || tCols.isEmpty()) {
+                    subSt.put("status", "MISSING");
+                    subSt.put("diffs", Collections.emptyList());
+                    missingSubCount++;
+                } else {
+                    List<Map<String, Object>> diffs = buildColumnDiffList(tableName, sourceColumns, tCols);
+                    boolean subMatch = diffs.stream().noneMatch(d -> "TYPE_DIFF".equals(d.get("diffType")) || "SOURCE_ONLY".equals(d.get("diffType")));
+                    subSt.put("status", subMatch ? "MATCH" : "DIFF");
+                    subSt.put("diffs", diffs);
+                    if (subMatch) matchSubCount++;
+                    else diffSubCount++;
+                    if (i == 0) schemaDiffList = diffs; // Default sample diff for preview
+                }
+                subTableDetails.add(subSt);
+            }
+
+            isSchemaMatch = (matchSubCount == 100);
+            shardedSchemaSummary.put("matchSubCount", matchSubCount);
+            shardedSchemaSummary.put("missingSubCount", missingSubCount);
+            shardedSchemaSummary.put("diffSubCount", diffSubCount);
+            shardedSchemaSummary.put("subTableDetails", subTableDetails);
+            result.put("shardedSchemaSummary", shardedSchemaSummary);
+            shardedSchemaDetailsCache.put(progressId + "_" + tableName, shardedSchemaSummary);
+        } else {
+            // 普通表: 单表结构核验
+            List<Map<String, Object>> targetColumns = targetMapper.getColumns(tableName);
+            if (targetColumns == null || targetColumns.isEmpty()) {
+                isSchemaMatch = false;
+                result.put("schemaStatus", "MISSING");
+                result.put("schemaMessage", "目标库中不存在此表");
+            } else {
+                schemaDiffList = buildColumnDiffList(tableName, sourceColumns, targetColumns);
+                isSchemaMatch = schemaDiffList.stream().noneMatch(d -> "TYPE_DIFF".equals(d.get("diffType")) || "SOURCE_ONLY".equals(d.get("diffType")));
+            }
+        }
+
+        result.put("schemaStatus", isSchemaMatch ? "MATCH" : "DIFF");
+        schemaDetailsCache.put(progressId + "_" + tableName, schemaDiffList);
+
+        // 2. 主键字段识别 (PK Identification)
+        List<String> pkCols = sourceMapper.getPrimaryKeyColumns(tableName);
+        if (pkCols == null) pkCols = new ArrayList<>();
+        if (pkCols.isEmpty()) {
+            for (String sCol : sourceColNames) {
+                if ("SERIAL_NO".equalsIgnoreCase(sCol) || "TX_SERIAL_NO".equalsIgnoreCase(sCol) || "ID".equalsIgnoreCase(sCol) || "AUTO_ID".equalsIgnoreCase(sCol)) {
+                    pkCols.add(sCol);
+                }
+            }
+            if (pkCols.isEmpty() && sourceColNames.stream().anyMatch("CUST_NO"::equalsIgnoreCase)) {
+                pkCols.add("CUST_NO");
+            }
+        }
+        if (pkCols.isEmpty()) {
+            for (String col : sourceColNames) {
+                if (!"_MIGRATION_CUST_NO".equalsIgnoreCase(col)) {
+                    pkCols.add(col);
+                }
+            }
+        }
+        final List<String> finalPkCols = pkCols;
+
+        // 3. 分批数据核对 (Data Check with 500-Customer Batches)
+        int batchSize = 500;
+        int totalCustomers = allCustNos.size();
+        long sourceTotalRecords = 0;
+        long targetTotalRecords = 0;
+        long matchRecords = 0;
+        long diffRecords = 0;
+
+        List<Map<String, Object>> detailedDiffRows = new ArrayList<>();
+
+        for (int bIdx = 0; bIdx < totalCustomers; bIdx += batchSize) {
+            int toIdx = Math.min(bIdx + batchSize, totalCustomers);
+            List<String> batchCustNos = allCustNos.subList(bIdx, toIdx);
+
+            // 3.1 提取源库数据
+            List<Map<String, Object>> sRows;
+            if (isTbspData) {
+                sRows = sourceMapper.getDataByAssociatedCustNos(tableName, "itsp_jnl", batchCustNos);
+            } else {
+                sRows = sourceMapper.getDataByCustNos(tableName, batchCustNos);
+            }
+            if (sRows == null) sRows = Collections.emptyList();
+            sourceTotalRecords += sRows.size();
+
+            // 3.2 提取目标库数据
+            List<Map<String, Object>> tRows = new ArrayList<>();
+            if (isTbspData) {
+                // 按客户号后两位路由到 tbsp_data_00 ~ tbsp_data_99
+                Map<Integer, List<String>> suffixGroups = new HashMap<>();
+                for (String cNo : batchCustNos) {
+                    int suffixNum = 0;
+                    if (cNo != null && cNo.length() >= 2) {
+                        try {
+                            suffixNum = Math.abs(Integer.parseInt(cNo.substring(cNo.length() - 2)));
+                        } catch (Exception ignored) {}
+                    }
+                    suffixGroups.computeIfAbsent(suffixNum % 100, k -> new ArrayList<>()).add(cNo);
+                }
+
+                for (Map.Entry<Integer, List<String>> entry : suffixGroups.entrySet()) {
+                    String subTable = String.format("%s_%02d", tableName, entry.getKey());
+                    try {
+                        List<Map<String, Object>> subRows = targetMapper.getDataByCustNos(subTable, entry.getValue());
+                        if (subRows != null) tRows.addAll(subRows);
+                    } catch (Exception ignored) {}
+                }
+            } else {
+                try {
+                    List<Map<String, Object>> normalTRows = targetMapper.getDataByCustNos(tableName, batchCustNos);
+                    if (normalTRows != null) tRows.addAll(normalTRows);
+                } catch (Exception ignored) {}
+            }
+            targetTotalRecords += tRows.size();
+
+            // 3.3 内存中构建目标库主键索引并比对 (Strict PK Map)
+            Map<String, Map<String, Object>> tRowPkMap = new HashMap<>();
+            for (Map<String, Object> tRow : tRows) {
+                String tPk = buildRowPkKey(tRow, finalPkCols);
+                tRowPkMap.put(tPk, tRow);
+            }
+
+            // 按客户组织源数据
+            Map<String, List<Map<String, Object>>> sMapByCustNo = new HashMap<>();
+            for (Map<String, Object> sRow : sRows) {
+                String cNo = isTbspData
+                        ? String.valueOf(sRow.get("_MIGRATION_CUST_NO"))
+                        : (sRow.get("CUST_NO") != null ? String.valueOf(sRow.get("CUST_NO")) : "UNKNOWN");
+                sMapByCustNo.computeIfAbsent(cNo, k -> new ArrayList<>()).add(sRow);
+            }
+
+            Map<String, List<Map<String, Object>>> tMapByCustNo = new HashMap<>();
+            for (Map<String, Object> tRow : tRows) {
+                String cNo = tRow.get("CUST_NO") != null ? String.valueOf(tRow.get("CUST_NO")) : "UNKNOWN";
+                tMapByCustNo.computeIfAbsent(cNo, k -> new ArrayList<>()).add(tRow);
+            }
+
+            for (String cNo : batchCustNos) {
+                List<Map<String, Object>> sCustRows = sMapByCustNo.getOrDefault(cNo, Collections.emptyList());
+                List<Map<String, Object>> tCustRows = tMapByCustNo.getOrDefault(cNo, Collections.emptyList());
+
+                // 只校验源库里有数据的客户
+                if (sCustRows.isEmpty()) {
+                    continue;
+                }
+
+                List<Map<String, Object>> custDiffItems = new ArrayList<>();
+                int custMatchCount = 0;
+
+                for (Map<String, Object> sRow : sCustRows) {
+                    String sPk = buildRowPkKey(sRow, finalPkCols);
+                    Map<String, Object> tRow = tRowPkMap.get(sPk);
+
+                    if (tRow == null) {
+                        Map<String, Object> diffItem = new HashMap<>();
+                        diffItem.put("pk", sPk);
+                        diffItem.put("diffType", "MISSING_IN_TARGET");
+                        diffItem.put("description", "目标库未找到主键为 [" + sPk + "] 的记录");
+                        diffItem.put("diffColumns", Collections.singletonList("目标库缺失此记录"));
+                        diffItem.put("sourceRow", sRow);
+                        diffItem.put("targetRow", null);
+                        custDiffItems.add(diffItem);
+                        continue;
+                    }
+
+                    // 目标库找到了相同主键的记录，比对源库所拥有的全部字段
+                    List<String> colDiffs = new ArrayList<>();
+                    for (String sCol : sourceColNames) {
+                        if ("_MIGRATION_CUST_NO".equalsIgnoreCase(sCol)) continue;
+                        Object sVal = sRow.get(sCol);
+                        Object tVal = tRow.get(sCol);
+                        if (tVal == null) {
+                            for (Map.Entry<String, Object> entry : tRow.entrySet()) {
+                                if (entry.getKey() != null && entry.getKey().equalsIgnoreCase(sCol)) {
+                                    tVal = entry.getValue();
+                                    break;
+                                }
+                            }
+                        }
+                        String sStr = sVal != null ? sVal.toString().trim() : "";
+                        String tStr = tVal != null ? tVal.toString().trim() : "";
+                        if (!sStr.equals(tStr)) {
+                            colDiffs.add(String.format("%s (源: '%s', 标: '%s')", sCol, sStr, tStr));
+                        }
+                    }
+
+                    if (colDiffs.isEmpty()) {
+                        custMatchCount++;
+                    } else {
+                        Map<String, Object> diffItem = new HashMap<>();
+                        diffItem.put("pk", sPk);
+                        diffItem.put("diffType", "FIELD_MISMATCH");
+                        diffItem.put("description", "字段值不一致: " + String.join(", ", colDiffs));
+                        diffItem.put("diffColumns", colDiffs);
+                        diffItem.put("sourceRow", sRow);
+                        diffItem.put("targetRow", tRow);
+                        custDiffItems.add(diffItem);
+                    }
+                }
+
+                boolean custAllMatch = custDiffItems.isEmpty();
+                if (custAllMatch) {
+                    matchRecords++;
+                } else {
+                    diffRecords++;
+                }
+
+                // 记录明细行
+                Map<String, Object> diffDetail = new HashMap<>();
+                diffDetail.put("custNo", cNo);
+                diffDetail.put("sourceCount", sCustRows.size());
+                diffDetail.put("targetCount", tCustRows.size());
+                diffDetail.put("match", custAllMatch);
+                diffDetail.put("diffCount", custDiffItems.size());
+                diffDetail.put("matchCount", custMatchCount);
+                diffDetail.put("diffItems", custDiffItems);
+                
+                if (!custDiffItems.isEmpty()) {
+                    Map<String, Object> firstDiff = custDiffItems.get(0);
+                    diffDetail.put("sourceData", firstDiff.get("sourceRow"));
+                    diffDetail.put("targetData", firstDiff.get("targetRow"));
+                    diffDetail.put("samplePk", firstDiff.get("pk"));
+                    diffDetail.put("diffColumns", firstDiff.get("diffColumns"));
+                } else {
+                    Map<String, Object> firstSRow = sCustRows.get(0);
+                    String firstPk = buildRowPkKey(firstSRow, finalPkCols);
+                    diffDetail.put("sourceData", firstSRow);
+                    diffDetail.put("targetData", tRowPkMap.get(firstPk));
+                    diffDetail.put("samplePk", firstPk);
+                    diffDetail.put("diffColumns", Collections.emptyList());
+                }
+
+                detailedDiffRows.add(diffDetail);
+            }
+        }
+
+        result.put("sourceTotalRecords", sourceTotalRecords);
+        result.put("targetTotalRecords", targetTotalRecords);
+        result.put("matchRecords", matchRecords);
+        result.put("diffRecords", diffRecords);
+
+        if (sourceTotalRecords == 0) {
+            result.put("dataStatus", "NO_DATA");
+        } else if (diffRecords == 0) {
+            result.put("dataStatus", "MATCH");
+        } else {
+            result.put("dataStatus", "DIFF");
+        }
+
+        // Cache details for on-demand drill-down
+        verificationDetailsCache.put(progressId + "_" + tableName, detailedDiffRows);
+
+        return result;
+    }
+
+    public Map<String, Object> getTableVerifyDetails(String progressId, String tableName, String filterStatus, String searchKeyword, int page, int pageSize) {
+        List<Map<String, Object>> allRows = verificationDetailsCache.getOrDefault(progressId + "_" + tableName, Collections.emptyList());
+        
+        List<Map<String, Object>> filtered = allRows.stream().filter(row -> {
+            boolean match = Boolean.TRUE.equals(row.get("match"));
+            if ("DIFF_ONLY".equalsIgnoreCase(filterStatus) && match) return false;
+            if ("MATCH_ONLY".equalsIgnoreCase(filterStatus) && !match) return false;
+
+            if (searchKeyword != null && !searchKeyword.trim().isEmpty()) {
+                String kw = searchKeyword.trim().toLowerCase();
+                String custNo = String.valueOf(row.get("custNo")).toLowerCase();
+                if (!custNo.contains(kw)) return false;
+            }
+            return true;
+        }).collect(Collectors.toList());
+
+        int total = filtered.size();
+        int fromIndex = Math.min((page - 1) * pageSize, total);
+        int toIndex = Math.min(fromIndex + pageSize, total);
+        List<Map<String, Object>> paged = (fromIndex < total) ? filtered.subList(fromIndex, toIndex) : Collections.emptyList();
+
+        Map<String, Object> result = new HashMap<>();
+        result.put("total", total);
+        result.put("list", paged);
+        result.put("diffCount", allRows.stream().filter(r -> !Boolean.TRUE.equals(r.get("match"))).count());
+        result.put("matchCount", allRows.stream().filter(r -> Boolean.TRUE.equals(r.get("match"))).count());
+        result.put("totalCount", allRows.size());
+        return result;
+    }
+
+    public Object getTableSchemaDetails(String progressId, String tableName) {
+        if ("tbsp_data".equalsIgnoreCase(tableName)) {
+            Map<String, Object> shardedSummary = shardedSchemaDetailsCache.get(progressId + "_" + tableName);
+            if (shardedSummary != null) return shardedSummary;
+        }
+        return schemaDetailsCache.getOrDefault(progressId + "_" + tableName, Collections.emptyList());
+    }
 }
+

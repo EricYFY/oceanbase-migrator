@@ -2,6 +2,7 @@ import { createRouter, createWebHistory } from 'vue-router'
 import HomeView from '../views/HomeView.vue'
 import BusinessMigrationView from '../views/BusinessMigrationView.vue'
 import TechMigrationView from '../views/TechMigrationView.vue'
+import VerifyMigrationView from '../views/VerifyMigrationView.vue'
 
 const routes = [
   {
@@ -18,6 +19,11 @@ const routes = [
     path: '/tech-migration',
     name: 'TechMigration',
     component: TechMigrationView
+  },
+  {
+    path: '/verify-migration',
+    name: 'VerifyMigration',
+    component: VerifyMigrationView
   }
 ]
 

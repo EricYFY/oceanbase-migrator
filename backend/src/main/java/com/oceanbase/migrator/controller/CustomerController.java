@@ -94,7 +94,11 @@ public class CustomerController {
     }
 
     private void createTrackingTableIfNotExists() {
-        sourceMapper.createTrackingTableIfNotExists();
+        try {
+            sourceMapper.createTrackingTableIfNotExists();
+        } catch (Exception e) {
+            // Table might already exist or minor warning, continue
+        }
     }
 
     private void insertBatch(List<Map<String, String>> batchArgs) {

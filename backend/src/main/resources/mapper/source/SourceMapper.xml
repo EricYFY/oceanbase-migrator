@@ -74,7 +74,7 @@
         SELECT * FROM `${tableName}` LIMIT #{limit}
     </select>
 
-    <update id="createTrackingTableIfNotExists">
+    <update id="createTrackingTableIfNotExists" statementType="STATEMENT">
         CREATE TABLE IF NOT EXISTS migration_task_customers (
             id BIGINT AUTO_INCREMENT PRIMARY KEY,
             task_id VARCHAR(64) NOT NULL,
@@ -103,7 +103,9 @@
     <select id="getPrimaryKeyColumns" resultType="java.lang.String">
         SELECT COLUMN_NAME
         FROM information_schema.KEY_COLUMN_USAGE
-        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = #{tableName} AND CONSTRAINT_NAME = 'PRIMARY'
+        WHERE TABLE_SCHEMA = DATABASE() 
+          AND (LOWER(TABLE_NAME) = LOWER(#{tableName}))
+          AND CONSTRAINT_NAME = 'PRIMARY'
     </select>
 
     <select id="getDataByAssociatedCustNos" resultType="map">

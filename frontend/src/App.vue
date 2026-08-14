@@ -30,6 +30,13 @@
               >
                 ⚙️ 技术表迁移
               </el-button>
+              <el-button
+                :type="$route.path === '/verify-migration' ? 'primary' : ''"
+                :text="$route.path !== '/verify-migration'"
+                @click="$router.push('/verify-migration')"
+              >
+                🔍 校验迁移结果
+              </el-button>
             </div>
           </div>
 

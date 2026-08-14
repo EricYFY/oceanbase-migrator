@@ -17,9 +17,10 @@
           {{ row.targetUrl }}
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="140" fixed="right" align="center">
+      <el-table-column label="操作" width="190" fixed="right" align="center">
         <template #default="{ row }">
           <el-button type="primary" link @click="handleEdit(row)">编辑</el-button>
+          <el-button type="success" link @click="handleCopy(row)">复制</el-button>
           <el-button type="danger" link @click="handleDelete(row)" :disabled="row.envId === 'DEFAULT'">删除</el-button>
         </template>
       </el-table-column>
@@ -141,6 +142,18 @@ const handleAdd = () => {
 const handleEdit = (row) => {
   isEdit.value = true
   Object.keys(form).forEach(k => form[k] = row[k] || '')
+  formVisible.value = true
+}
+
+const handleCopy = (row) => {
+  isEdit.value = false
+  Object.keys(form).forEach(k => {
+    if (k === 'envId' || k === 'envName') {
+      form[k] = ''
+    } else {
+      form[k] = row[k] || ''
+    }
+  })
   formVisible.value = true
 }
 
