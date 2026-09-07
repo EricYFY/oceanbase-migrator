@@ -126,4 +126,12 @@
         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME LIKE CONCAT(#{prefix}, '_%')
     </select>
 
+    <select id="getTargetTables" resultType="java.lang.String">
+        SHOW TABLES
+    </select>
+
+    <select id="getCreateTableDdl" resultType="map">
+        SHOW CREATE TABLE `${tableName}`
+    </select>
+
 </mapper>

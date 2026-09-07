@@ -20,4 +20,6 @@ public interface TargetMapper {
     void insertSelect(@Param("targetTable") String targetTable, @Param("sourceTable") String sourceTable, @Param("columns") List<String> columns);
     List<Map<String, Object>> getAllSubTablesColumns(@Param("prefix") String prefix);
     List<Map<String, Object>> getAllSubTablesRows(@Param("prefix") String prefix);
+    List<String> getTargetTables();
+    Map<String, Object> getCreateTableDdl(@Param("tableName") String tableName);
 }

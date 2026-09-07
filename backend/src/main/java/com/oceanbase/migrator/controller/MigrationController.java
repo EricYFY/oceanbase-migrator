@@ -158,49 +158,4 @@ public class MigrationController {
             return ApiResponse.error(e.getMessage());
         }
     }
-
-    // ==========================================
-    // 校验迁移结果 API (Verify Migration Results)
-    // ==========================================
-    @PostMapping("/verify-result/start")
-    public ApiResponse<String> startVerifyResult(
-            @RequestParam("taskId") String taskId,
-            @RequestParam("tableNames") List<String> tableNames) {
-        if (tableNames == null || tableNames.isEmpty()) {
-            return ApiResponse.error("请至少勾选一张需要校验的表");
-        }
-        String progressId = UUID.randomUUID().toString();
-        String envId = com.oceanbase.migrator.config.EnvContextHolder.getEnvId();
-        progressService.initTask(progressId);
-        migrationService.startVerifyResultAsync(progressId, taskId, tableNames, envId);
-        return ApiResponse.success(progressId);
-    }
-
-    @GetMapping("/verify-result/table-details")
-    public ApiResponse<Map<String, Object>> getTableVerifyDetails(
-            @RequestParam("progressId") String progressId,
-            @RequestParam("tableName") String tableName,
-            @RequestParam(value = "filterStatus", defaultValue = "ALL") String filterStatus,
-            @RequestParam(value = "searchKeyword", required = false) String searchKeyword,
-            @RequestParam(value = "page", defaultValue = "1") int page,
-            @RequestParam(value = "pageSize", defaultValue = "10") int pageSize) {
-        try {
-            Map<String, Object> details = migrationService.getTableVerifyDetails(progressId, tableName, filterStatus, searchKeyword, page, pageSize);
-            return ApiResponse.success(details);
-        } catch (Exception e) {
-            return ApiResponse.error(e.getMessage());
-        }
-    }
-
-    @GetMapping("/verify-result/schema-details")
-    public ApiResponse<Object> getTableSchemaDetails(
-            @RequestParam("progressId") String progressId,
-            @RequestParam("tableName") String tableName) {
-        try {
-            Object details = migrationService.getTableSchemaDetails(progressId, tableName);
-            return ApiResponse.success(details);
-        } catch (Exception e) {
-            return ApiResponse.error(e.getMessage());
-        }
-    }
 }

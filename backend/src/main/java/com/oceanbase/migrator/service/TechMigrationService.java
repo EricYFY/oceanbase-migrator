@@ -6,6 +6,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
+import java.io.*;
 import java.util.*;
 import java.util.stream.Collectors;
 
@@ -262,5 +263,325 @@ public class TechMigrationService {
         res.put("status", "SUCCESS");
         res.put("message", "建表成功（空表）");
         return res;
+    }
+
+    // ==========================================
+    // 导出目标库技术表 SQL (DDL / DML 独立导出)
+    // ==========================================
+
+    /**
+     * 扫描并获取目标库的所有表清单
+     */
+    public List<String> getTargetTables() {
+        List<String> tables = targetMapper.getTargetTables();
+        if (tables == null) return Collections.emptyList();
+        // 过滤掉临时表和追踪表
+        return tables.stream()
+                .filter(t -> !t.startsWith("temp_") && !t.equalsIgnoreCase("migration_task_customers"))
+                .collect(Collectors.toList());
+    }
+
+    // ------------------------------------------
+    // 1. DDL 独立导出逻辑
+    // ------------------------------------------
+
+    /**
+     * 生成所选表的 DDL SQL 字符串
+     */
+    public String generateDdlSql(List<String> tableNames) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("-- ========================================================\n");
+        sb.append("-- OceanBase Migrator - Table Structure (DDL)\n");
+        sb.append("-- Export Time: ").append(new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new Date())).append("\n");
+        sb.append("-- Total Tables: ").append(tableNames.size()).append("\n");
+        sb.append("-- ========================================================\n\n");
+        sb.append("SET FOREIGN_KEY_CHECKS = 0;\n\n");
+
+        for (String tbl : tableNames) {
+            sb.append("-- ----------------------------\n");
+            sb.append("-- Table structure for `").append(tbl).append("`\n");
+            sb.append("-- ----------------------------\n");
+            sb.append("DROP TABLE IF EXISTS `").append(tbl).append("`;\n");
+
+            try {
+                Map<String, Object> ddlMap = targetMapper.getCreateTableDdl(tbl);
+                String ddl = ddlMap != null ? (String) ddlMap.get("Create Table") : null;
+                if (ddl != null && !ddl.trim().isEmpty()) {
+                    sb.append(ddl).append(";\n\n");
+                } else {
+                    sb.append("-- Warning: Could not retrieve DDL for table ").append(tbl).append("\n\n");
+                }
+            } catch (Exception e) {
+                sb.append("-- Error getting DDL for `").append(tbl).append("`: ").append(e.getMessage()).append("\n\n");
+            }
+        }
+
+        sb.append("SET FOREIGN_KEY_CHECKS = 1;\n");
+        return sb.toString();
+    }
+
+    /**
+     * 导出 DDL 文件流
+     */
+    public void exportDdlFile(List<String> tableNames, java.io.OutputStream outputStream) throws java.io.IOException {
+        java.io.OutputStreamWriter osw = new java.io.OutputStreamWriter(outputStream, java.nio.charset.StandardCharsets.UTF_8);
+        osw.write(generateDdlSql(tableNames));
+        osw.flush();
+    }
+
+    /**
+     * 获取 DDL 预览信息
+     */
+    public Map<String, Object> previewDdl(List<String> tableNames) {
+        Map<String, Object> result = new HashMap<>();
+        result.put("totalTables", tableNames.size());
+        result.put("ddlContent", generateDdlSql(tableNames));
+        return result;
+    }
+
+    // ------------------------------------------
+    // 2. DML 独立导出逻辑 (>1000条自动拆分为独立文件)
+    // ------------------------------------------
+
+    /**
+     * 获取 DML 导出元数据与文件规划（按数据量是否大于1000条拆分）
+     */
+    public Map<String, Object> getDmlExportPlanMetadata(List<String> tableNames) {
+        Map<String, Object> result = new HashMap<>();
+        if (tableNames == null || tableNames.isEmpty()) {
+            result.put("fileList", Collections.emptyList());
+            result.put("totalTables", 0);
+            result.put("totalRecords", 0L);
+            return result;
+        }
+
+        List<Map<String, Object>> fileList = new ArrayList<>();
+        List<String> smallTables = new ArrayList<>();
+        List<Map<String, Object>> largeTables = new ArrayList<>();
+        long totalRecords = 0L;
+
+        // 统计各表数据量，划分 <=1000 与 >1000
+        for (String tbl : tableNames) {
+            Long count = targetMapper.getTableRowCount(tbl);
+            if (count == null) count = 0L;
+            totalRecords += count;
+
+            if (count > 1000) {
+                Map<String, Object> largeTblInfo = new HashMap<>();
+                largeTblInfo.put("tableName", tbl);
+                largeTblInfo.put("rowCount", count);
+                largeTables.add(largeTblInfo);
+
+                Map<String, Object> largeFile = new HashMap<>();
+                largeFile.put("fileName", "dml_" + tbl + ".sql");
+                largeFile.put("type", "DML_LARGE");
+                largeFile.put("tableName", tbl);
+                largeFile.put("rowCount", count);
+                largeFile.put("description", String.format("独立大表数据插入脚本 (共 %d 条数据)", count));
+                fileList.add(largeFile);
+            } else {
+                smallTables.add(tbl);
+            }
+        }
+
+        // dml.sql (包含所有数据量 <=1000 的表数据)
+        if (!smallTables.isEmpty()) {
+            Map<String, Object> dmlCommonFile = new HashMap<>();
+            dmlCommonFile.put("fileName", "dml.sql");
+            dmlCommonFile.put("type", "DML_COMMON");
+            dmlCommonFile.put("tableCount", smallTables.size());
+            dmlCommonFile.put("tables", smallTables);
+            dmlCommonFile.put("description", String.format("包含 %d 张常规技术表数据插入语句 (每表 ≤1000 条)", smallTables.size()));
+            fileList.add(0, dmlCommonFile); // 放在首位
+        }
+
+        // 生成首张表的 DML 样本预览
+        java.io.StringWriter dmlSw = new java.io.StringWriter();
+        if (!tableNames.isEmpty()) {
+            try {
+                writeTableDml(tableNames.get(0), dmlSw);
+            } catch (Exception ignored) {}
+        }
+
+        result.put("fileList", fileList);
+        result.put("totalTables", tableNames.size());
+        result.put("totalRecords", totalRecords);
+        result.put("smallTablesCount", smallTables.size());
+        result.put("largeTablesCount", largeTables.size());
+        result.put("dmlSamplePreview", dmlSw.toString());
+        return result;
+    }
+
+    /**
+     * 导出 DML 打包 ZIP 文件（内含 dml.sql 及大于1000条表的各个 dml_${tableName}.sql）
+     */
+    public void exportDmlZip(List<String> tableNames, java.io.OutputStream outputStream) throws java.io.IOException {
+        java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(outputStream);
+        java.io.OutputStreamWriter osw = new java.io.OutputStreamWriter(zos, java.nio.charset.StandardCharsets.UTF_8);
+
+        List<String> smallTables = new ArrayList<>();
+        List<String> largeTables = new ArrayList<>();
+        for (String tbl : tableNames) {
+            Long count = targetMapper.getTableRowCount(tbl);
+            if (count != null && count > 1000) {
+                largeTables.add(tbl);
+            } else {
+                smallTables.add(tbl);
+            }
+        }
+
+        // 1. 写入常规表数据 dml.sql (<= 1000 条)
+        if (!smallTables.isEmpty()) {
+            zos.putNextEntry(new java.util.zip.ZipEntry("dml.sql"));
+            osw.write("-- ========================================================\n");
+            osw.write("-- OceanBase Migrator - Table Data (DML: Small Tables <= 1000 rows)\n");
+            osw.write("-- Export Time: " + new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new Date()) + "\n");
+            osw.write("-- Total Small Tables: " + smallTables.size() + "\n");
+            osw.write("-- ========================================================\n\n");
+            osw.write("SET FOREIGN_KEY_CHECKS = 0;\n\n");
+            for (String tbl : smallTables) {
+                writeTableDml(tbl, osw);
+            }
+            osw.write("SET FOREIGN_KEY_CHECKS = 1;\n");
+            osw.flush();
+            zos.closeEntry();
+        }
+
+        // 2. 大于 1000 条的数据表，单独写入 dml_${tableName}.sql
+        for (String tbl : largeTables) {
+            String entryName = "dml_" + tbl + ".sql";
+            zos.putNextEntry(new java.util.zip.ZipEntry(entryName));
+            osw.write("-- ========================================================\n");
+            osw.write("-- OceanBase Migrator - Table Data (DML: Large Table `" + tbl + "` > 1000 rows)\n");
+            osw.write("-- Export Time: " + new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new Date()) + "\n");
+            osw.write("-- ========================================================\n\n");
+            osw.write("SET FOREIGN_KEY_CHECKS = 0;\n\n");
+            writeTableDml(tbl, osw);
+            osw.write("SET FOREIGN_KEY_CHECKS = 1;\n");
+            osw.flush();
+            zos.closeEntry();
+        }
+
+        zos.finish();
+        zos.flush();
+    }
+
+    /**
+     * 写入单张表的 DML SQL 到 Writer 中
+     */
+    public void writeTableDml(String tableName, java.io.Writer writer) throws java.io.IOException {
+        List<Map<String, Object>> columnsInfo = targetMapper.getColumns(tableName);
+        if (columnsInfo == null || columnsInfo.isEmpty()) {
+            writer.write("-- Warning: No columns found for table `" + tableName + "`\n\n");
+            return;
+        }
+        List<String> columns = columnsInfo.stream()
+                .map(c -> (String) c.get("COLUMN_NAME"))
+                .collect(Collectors.toList());
+
+        Long totalCount = targetMapper.getTableRowCount(tableName);
+        if (totalCount == null) totalCount = 0L;
+
+        writer.write("-- ----------------------------\n");
+        writer.write("-- Records of `" + tableName + "` (Total: " + totalCount + ")\n");
+        writer.write("-- ----------------------------\n");
+
+        if (totalCount == 0) {
+            writer.write("-- (Table has no records)\n\n");
+            return;
+        }
+
+        int pageSize = 500;
+        long offset = 0;
+        String columnListStr = columns.stream().map(c -> "`" + c + "`").collect(Collectors.joining(", "));
+
+        while (offset < totalCount) {
+            List<Map<String, Object>> rows = targetMapper.getFullTableData(tableName, pageSize, offset);
+            if (rows == null || rows.isEmpty()) break;
+
+            writer.write("INSERT INTO `" + tableName + "` (" + columnListStr + ") VALUES\n");
+            for (int i = 0; i < rows.size(); i++) {
+                Map<String, Object> row = rows.get(i);
+                writer.write("  (");
+                for (int cIdx = 0; cIdx < columns.size(); cIdx++) {
+                    String col = columns.get(cIdx);
+                    Object val = row.get(col);
+                    writer.write(formatSqlValue(val));
+                    if (cIdx < columns.size() - 1) {
+                        writer.write(", ");
+                    }
+                }
+                writer.write(")");
+                if (i < rows.size() - 1) {
+                    writer.write(",\n");
+                } else {
+                    writer.write(";\n");
+                }
+            }
+            writer.write("\n");
+            offset += rows.size();
+        }
+        writer.write("\n");
+    }
+
+    /**
+     * 将 SQL 字段值格式化并转义
+     */
+    private String formatSqlValue(Object val) {
+        if (val == null) {
+            return "NULL";
+        }
+        if (val instanceof Number) {
+            return val.toString();
+        }
+        if (val instanceof Boolean) {
+            return (Boolean) val ? "1" : "0";
+        }
+        if (val instanceof byte[]) {
+            byte[] bytes = (byte[]) val;
+            StringBuilder sb = new StringBuilder("0x");
+            for (byte b : bytes) {
+                sb.append(String.format("%02X", b));
+            }
+            return sb.toString();
+        }
+        String str = val.toString();
+        // 转义反斜杠和单引号
+        str = str.replace("\\", "\\\\").replace("'", "\\'");
+        return "'" + str + "'";
+    }
+
+    /**
+     * 单独导出一个指定文件（ddl.sql、dml.sql 或 dml_${tableName}.sql）
+     */
+    public void exportSingleFile(List<String> tableNames, String targetFileName, java.io.OutputStream outputStream) throws java.io.IOException {
+        java.io.OutputStreamWriter osw = new java.io.OutputStreamWriter(outputStream, java.nio.charset.StandardCharsets.UTF_8);
+
+        if ("ddl.sql".equalsIgnoreCase(targetFileName)) {
+            osw.write(generateDdlSql(tableNames));
+        } else if ("dml.sql".equalsIgnoreCase(targetFileName)) {
+            osw.write("-- ========================================================\n");
+            osw.write("-- OceanBase Migrator - Table Data (DML: Small Tables <= 1000 rows)\n");
+            osw.write("-- Export Time: " + new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new Date()) + "\n");
+            osw.write("-- ========================================================\n\n");
+            osw.write("SET FOREIGN_KEY_CHECKS = 0;\n\n");
+            for (String tbl : tableNames) {
+                Long count = targetMapper.getTableRowCount(tbl);
+                if (count == null || count <= 1000) {
+                    writeTableDml(tbl, osw);
+                }
+            }
+            osw.write("SET FOREIGN_KEY_CHECKS = 1;\n");
+        } else if (targetFileName != null && targetFileName.startsWith("dml_") && targetFileName.endsWith(".sql")) {
+            String tbl = targetFileName.substring(4, targetFileName.length() - 4);
+            osw.write("-- ========================================================\n");
+            osw.write("-- OceanBase Migrator - Table Data (DML: Large Table `" + tbl + "`)\n");
+            osw.write("-- Export Time: " + new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new Date()) + "\n");
+            osw.write("-- ========================================================\n\n");
+            osw.write("SET FOREIGN_KEY_CHECKS = 0;\n\n");
+            writeTableDml(tbl, osw);
+            osw.write("SET FOREIGN_KEY_CHECKS = 1;\n");
+        }
+        osw.flush();
     }
 }

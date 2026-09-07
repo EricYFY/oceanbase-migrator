@@ -630,7 +630,7 @@ const startVerification = async () => {
     formData.append('taskId', taskId.value)
     selectedTables.value.forEach(t => formData.append('tableNames', t))
 
-    const res = await axios.post('/oceanbase-migrator/api/migration/verify-result/start', formData)
+    const res = await axios.post('/oceanbase-migrator/api/verify-result/start', formData)
     if (res.data && res.data.code === 200) {
       currentProgressId.value = res.data.data
       pollProgress()
@@ -693,7 +693,7 @@ const openSchemaModal = async (row) => {
   schemaModalVisible.value = true
 
   try {
-    const res = await axios.get('/oceanbase-migrator/api/migration/verify-result/schema-details', {
+    const res = await axios.get('/oceanbase-migrator/api/verify-result/schema-details', {
       params: { progressId: currentProgressId.value, tableName: row.tableName }
     })
     if (res.data && res.data.code === 200) {
@@ -735,7 +735,7 @@ const fetchTableDetails = async (page = 1) => {
 
   loadingDetails.value = true
   try {
-    const res = await axios.get('/oceanbase-migrator/api/migration/verify-result/table-details', {
+    const res = await axios.get('/oceanbase-migrator/api/verify-result/table-details', {
       params: {
         progressId: currentProgressId.value,
         tableName: currentTable.value.tableName,
